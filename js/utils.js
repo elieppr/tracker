@@ -150,19 +150,27 @@ function icon(name, className = 'icon') {
 
 // ---- Feelings ----
 
-// In a feelings check-in, every value is a feeling except this optional rating of how
-// manageable it all felt (for emotional regulation).
+// Check-ins from before the manageability question was removed may still have this value;
+// it's ignored everywhere.
 const COPING_FIELD = 'Coping';
+// Used to guess whether a feeling is negative when it doesn't say (older check-ins).
 const UNPLEASANT_FEELINGS = ['anxious', 'stressed', 'overwhelmed', 'sad', 'lonely', 'irritable', 'angry', 'frustrated',
     'afraid', 'scared', 'worried', 'nervous', 'ashamed', 'guilty', 'jealous', 'hurt', 'disappointed', 'bored', 'tired',
-    'exhausted', 'restless', 'numb', 'hopeless', 'embarrassed', 'annoyed', 'upset', 'down', 'insecure'];
+    'exhausted', 'restless', 'numb', 'hopeless', 'embarrassed', 'annoyed', 'upset', 'down', 'insecure', 'drained'];
 
 function feelingNames(tracker) {
     return tracker.fields.map(f => f.name).filter(n => n && n !== COPING_FIELD);
 }
 
-function isUnpleasant(feeling) {
-    return UNPLEASANT_FEELINGS.includes(feeling.trim().toLowerCase());
+// "positive" or "negative": the feeling's own setting, or a guess from its name.
+function feelingValence(tracker, name) {
+    const field = tracker && tracker.fields.find(f => f.name === name);
+    if (field && field.valence) return field.valence;
+    return UNPLEASANT_FEELINGS.includes(String(name).trim().toLowerCase()) ? 'negative' : 'positive';
+}
+
+function isNegativeFeeling(tracker, name) {
+    return feelingValence(tracker, name) === 'negative';
 }
 
 function isCheckIn(e) {

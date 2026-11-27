@@ -1,12 +1,9 @@
 {
   "name": "tracker",
   "private": true,
-  "description": "Personal tracker dashboard backed by Google Sheets",
+  "description": "Personal tracker dashboard backed by Supabase",
   "scripts": {
-    "test": "node dev/server.test.js",
-    "deploy": "sh dev/deploy.sh"
-  },
-  "devDependencies": {
-    "@google/clasp": "^3.4.1"
+    "test": "node dev/backend.test.js && node dev/build-function.js --check",
+    "build:function": "node dev/build-function.js"
   }
 }

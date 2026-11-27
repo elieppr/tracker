@@ -60,7 +60,11 @@
   global.SpreadsheetApp = { getActiveSpreadsheet: () => ss };
   global.Utilities = {
     getUuid: () => 'id-' + Math.random().toString(36).slice(2, 10),
-    formatDate: d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`,
+    formatDate: (d, tz, pattern) => {
+      const pad = n => String(n).padStart(2, '0');
+      const day = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      return /HH/.test(pattern || '') ? `${day}T${pad(d.getHours())}:${pad(d.getMinutes())}` : day;
+    },
   };
   const props = {};
   global.PropertiesService = {

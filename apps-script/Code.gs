@@ -29,8 +29,8 @@ const SHEETS = {
     // or "days" (whole-day episodes like a period or a cold; the end is blank while ongoing).
     // Tally trackers (like water) add their entries up into a daily total. Cycle trackers are
     // "days" trackers that repeat (like a period): every day counts as a day of the cycle.
-    // Feelings trackers are check-ins: each value is a feeling (with its intensity), picked from
-    // the tracker's list, plus an optional "Coping" rating.
+    // Feelings trackers are check-ins: each value is a feeling (with its intensity, 1-5), picked
+    // from the tracker's list. Each feeling in Fields says whether it's positive or negative.
     // Missing says what a day without an entry means, for analysis: "zero" (it didn't happen,
     // like a headache), "unknown" (it just wasn't logged, like mood), or "auto" (guess).
     // Colors says how the timeline colors its entries: "amount" (darker = more), or
@@ -108,11 +108,8 @@ const ACTIONS = {
     if (!tracker) throw new Error(`Tracker "${entry.tracker}" not found`);
 
     const episode = rowToTracker(tracker).timing === 'days';
-    const values = (entry.values || [])
-      .filter(v => v && v.value !== '' && v.value != null)
-      .map(v => ({ field: String(v.field || ''), value: Number(v.value), unit: String(v.unit || '') }));
+    const values = cleanValues(entry.values);
     if (!values.length && !episode) throw new Error('Enter at least one value');
-    if (values.some(v => !isFinite(v.value))) throw new Error('Values must be numbers');
 
     const start = entry.start ? String(entry.start) : '';
     const end = entry.end ? String(entry.end) : '';
@@ -148,31 +145,57 @@ const ACTIONS = {
     return saved;
   },
 
-  // Changes an entry's times or notes, e.g. to end an ongoing episode.
+  // Changes an entry: its times, notes or day (e.g. to end an ongoing episode), or its values.
   updateEntry({ id, changes }) {
+    changes = changes || {};
     const update = {};
-    if (changes && 'start' in changes) update.Start = String(changes.start || '');
-    if (changes && 'end' in changes) update.End = String(changes.end || '');
-    if (changes && 'notes' in changes) update.Notes = String(changes.notes || '').trim();
-    if (changes && 'date' in changes) {
+    if ('start' in changes) update.Start = String(changes.start || '');
+    if ('end' in changes) update.End = String(changes.end || '');
+    if ('notes' in changes) update.Notes = String(changes.notes || '').trim();
+    if ('date' in changes) {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(changes.date)) throw new Error('Invalid date');
       update.Date = changes.date;
     }
     [update.Start, update.End].forEach(t => {
       if (t && !TIME_PATTERN.test(t)) throw new Error('Invalid time');
     });
-    const current = getTable('entries').rows.find(r => String(r.ID) === id);
+    const isEntry = entryMatcher(id);
+    const current = getTable('entries').rows.find(isEntry);
     if (!current) throw new Error('Entry not found');
     const start = 'Start' in update ? update.Start : formatDateTime(current.Start);
     const end = 'End' in update ? update.End : formatDateTime(current.End);
     if (start && end && end <= start) throw new Error('The end has to be after the start');
-    updateWhere('entries', r => String(r.ID) === id, update);
-    return groupEntries(getTable('entries').rows.filter(r => String(r.ID) === id))[0];
+
+    if (!('values' in changes)) {
+      updateWhere('entries', isEntry, update);
+      return groupEntries(getTable('entries').rows.filter(isEntry))[0];
+    }
+
+    // New values: replace the entry's rows (one per value), keeping everything else about it.
+    const values = cleanValues(changes.values);
+    const tracker = getTable('trackers').rows.find(r => String(r.Name) === String(current.Tracker));
+    const episode = Boolean(tracker) && rowToTracker(tracker).timing === 'days';
+    if (!values.length && !episode) throw new Error('Enter at least one value');
+    const newId = String(current.ID || '').trim() || Utilities.getUuid();
+    const base = {
+      ID: newId,
+      Date: formatDate(current.Date),
+      Tracker: String(current.Tracker),
+      Category: String(current.Category),
+      Notes: String(current.Notes ?? ''),
+      Start: start,
+      End: end,
+      Created: current.Created instanceof Date ? current.Created.toISOString() : String(current.Created ?? ''),
+      ...update,
+    };
+    deleteWhere('entries', isEntry);
+    const rows = values.length ? values : [{ field: '', value: '', unit: '' }];
+    appendRecords('entries', rows.map(v => ({ ...base, Field: v.field, Value: v.value, Unit: v.unit })));
+    return groupEntries(getTable('entries').rows.filter(r => String(r.ID) === newId))[0];
   },
 
   deleteEntry({ id }) {
-    const rowMatch = /^row-(\d+)$/.exec(id); // entries typed into the sheet without an ID
-    const deleted = deleteWhere('entries', r => rowMatch ? r._row === Number(rowMatch[1]) : String(r.ID) === id);
+    const deleted = deleteWhere('entries', entryMatcher(id));
     if (!deleted) throw new Error('Entry not found');
     return { id };
   },
@@ -321,17 +344,28 @@ const ACTIONS = {
 
 function doPost(e) {
   let result;
+  let req = {};
   try {
-    const req = JSON.parse(e.postData.contents);
+    req = JSON.parse(e.postData.contents);
     checkSecret(req.secret);
-    const handler = ACTIONS[req.action];
+    const handler = findAction(req.action);
     if (!handler) throw new Error('Unknown action: ' + req.action);
     result = { ok: true, data: withLock(() => handler(req)) };
+    // Shortcuts read the reply's fields straight off the top level.
+    if (req.action === 'ask') Object.assign(result, result.data);
   } catch (err) {
     result = { ok: false, error: err.message };
+    if (req && req.action === 'ask') Object.assign(result, { type: 'done', prompt: '', options: [], state: '', message: err.message });
   }
   return ContentService.createTextOutput(JSON.stringify(result))
     .setMimeType(ContentService.MimeType.JSON);
+}
+
+// Actions live here and in Quick.gs (quick logging for shortcuts and the widget).
+function findAction(name) {
+  const groups = [ACTIONS].concat(typeof QUICK_ACTIONS === 'undefined' ? [] : [QUICK_ACTIONS]);
+  const group = groups.find(g => Object.prototype.hasOwnProperty.call(g, name));
+  return group ? group[name] : null;
 }
 
 function checkSecret(secret) {
@@ -448,6 +482,20 @@ function deleteWhere(key, match) {
 
 // ---- Conversions ----
 
+// Matches an entry's rows by its ID. Entries typed into the sheet without one are "row-<n>".
+function entryMatcher(id) {
+  const rowMatch = /^row-(\d+)$/.exec(id);
+  return r => (rowMatch ? r._row === Number(rowMatch[1]) && !String(r.ID || '').trim() : String(r.ID) === id);
+}
+
+function cleanValues(values) {
+  const clean = (values || [])
+    .filter(v => v && v.value !== '' && v.value != null)
+    .map(v => ({ field: String(v.field || ''), value: Number(v.value), unit: String(v.unit || '') }));
+  if (clean.some(v => !isFinite(v.value))) throw new Error('Values must be numbers');
+  return clean;
+}
+
 function groupEntries(rows) {
   const byId = new Map();
   rows.forEach(r => {
@@ -494,7 +542,7 @@ function rowToTracker(r) {
     feelings: r.Timing !== 'days' && (r.Feelings === true || String(r.Feelings).toLowerCase() === 'true'),
     missing: ['zero', 'unknown'].includes(r.Missing) ? r.Missing : 'auto',
     colors: ['higher-better', 'lower-better'].includes(r.Colors) ? r.Colors : 'amount',
-    fields: fields.map(f => ({ name: String(f.name || ''), unit: String(f.unit || '') })),
+    fields: fields.map(cleanField),
   };
 }
 
@@ -517,7 +565,7 @@ function cleanTracker(tracker) {
   const name = String((tracker && tracker.name) || '').trim();
   if (!name) throw new Error('Tracker name is required');
   const fields = ((tracker && tracker.fields) || [])
-    .map(f => ({ name: String(f.name || '').trim(), unit: String(f.unit || '').trim() }))
+    .map(cleanField)
     .filter(f => f.name || f.unit);
   const timing = ['span', 'days'].includes(tracker.timing) ? tracker.timing : 'moment';
   // Day episodes (like a period) don't need values; everything else records at least one.
@@ -576,6 +624,13 @@ function rowToMark(r) {
   };
 }
 
+// A tracker value: name and unit, plus "positive"/"negative" for feelings in a check-in.
+function cleanField(f) {
+  const field = { name: String((f && f.name) || '').trim(), unit: String((f && f.unit) || '').trim() };
+  if (f && ['positive', 'negative'].includes(f.valence)) field.valence = f.valence;
+  return field;
+}
+
 function rowToCategory(r) {
   return { name: String(r.Name), color: validColor(r.Color) ? r.Color : FALLBACK_COLOR };
 }
@@ -618,6 +673,7 @@ const SAMPLE_CATEGORIES = [
 ];
 
 const SAMPLE_FEELINGS = ['Happy', 'Calm', 'Content', 'Grateful', 'Excited', 'Anxious', 'Stressed', 'Overwhelmed', 'Sad', 'Lonely', 'Irritable', 'Angry'];
+const SAMPLE_NEGATIVE = ['Anxious', 'Stressed', 'Overwhelmed', 'Sad', 'Lonely', 'Irritable', 'Angry'];
 
 const SAMPLE_TRACKERS = [
   { name: 'Sleep', category: 'Health', timing: 'span', missing: 'unknown', fields: [{ name: '', unit: 'hours' }] },
@@ -639,7 +695,7 @@ const SAMPLE_TRACKERS = [
     category: 'Mind',
     timing: 'moment',
     feelings: true,
-    fields: SAMPLE_FEELINGS.map(name => ({ name, unit: '1-5' })).concat([{ name: 'Coping', unit: '1-5' }]),
+    fields: SAMPLE_FEELINGS.map(name => ({ name, unit: '1-5', valence: SAMPLE_NEGATIVE.includes(name) ? 'negative' : 'positive' })),
   },
   { name: 'Vacation', category: 'Time', timing: 'days', fields: [] },
 ];
@@ -807,7 +863,7 @@ function buildSampleEntries(today) {
         Grateful: 0.12,
         Excited: vacation ? 0.4 : 0.05,
       };
-      const unpleasant = ['Anxious', 'Stressed', 'Overwhelmed', 'Irritable', 'Sad', 'Lonely', 'Angry'];
+      const unpleasant = SAMPLE_NEGATIVE;
       let felt = SAMPLE_FEELINGS.filter(f => feelRand() < chance[f]);
       if (!felt.length) felt = [stress > 0.8 ? 'Stressed' : 'Content'];
       const values = felt.map(f => ({
@@ -815,11 +871,6 @@ function buildSampleEntries(today) {
         unit: '1-5',
         value: clamp(Math.round(3 + (feelRand() - 0.5) * 2 + (unpleasant.includes(f) ? (stress - 0.6) * 1.5 : 0)), 1, 5),
       }));
-      if (feelRand() < 0.8) {
-        const worst = Math.max(0, ...values.filter(v => unpleasant.includes(v.field)).map(v => v.value));
-        const coping = 4.1 - Math.max(0, worst - 2) * 0.7 - (sleep < 6.5 ? 0.6 : 0) + (meditated ? 0.7 : 0) + (feelRand() - 0.5) * 1;
-        values.push({ field: 'Coping', unit: '1-5', value: clamp(Math.round(coping), 1, 5) });
-      }
       const notes = felt.includes('Overwhelmed') && feelRand() < 0.4 ? pick(['Too many deadlines', 'Long meetings', 'Took a walk, helped a bit'])
         : felt.includes('Calm') && meditated && feelRand() < 0.3 ? 'Meditation helped' : '';
       add('Feelings', values, at(21, 0, 50), notes);

@@ -1,8 +1,6 @@
 // App state, connecting to the sheet, and the Overview and Timeline tabs.
 // Loaded last: the other scripts only define functions used from here.
 
-let apiUrl = storageGet('tracker_apiUrl');
-let secret = storageGet('tracker_secret');
 let entries = [];     // { id, date, tracker, category, notes, created, values: [{ field, value, unit }] }
 let trackers = [];    // { name, category, fields: [{ name, unit }] }
 let categories = [];  // { name, color }
@@ -14,8 +12,6 @@ let renderedValueInputsFor; // undefined until the first render, so it always ru
 const FALLBACK_COLOR = '#9ca3af';
 const CATEGORY_PALETTE = ['#2563eb', '#10b981', '#f59e0b', '#8b5cf6', '#ef4444', '#06b6d4', '#ec4899', '#84cc16'];
 
-document.getElementById('entry-date').value = localDateString(new Date());
-
 // ---- Connection ----
 
 function switchTab(tab, button) {
@@ -26,20 +22,21 @@ function switchTab(tab, button) {
     hideTip();
     if (tab === 'insights') renderInsights();
     if (tab === 'timeline') renderTimeline();
+    if (tab === 'manage') renderQuickKeys();
 }
 
 async function loadData() {
     const data = await api('list');
-    if (!Array.isArray(data.categories) || !data.trackers.every(t => Array.isArray(t.fields))) {
-        throw new Error('Your Google Sheet is running an older version of the script. Paste in the latest apps-script/Code.gs, then use Deploy → Manage deployments → ✏️ → Version: New version.');
-    }
     entries = data.entries;
     trackers = data.trackers;
     categories = data.categories;
     marks = data.marks || [];
+    lastLoaded = Date.now();
     sortEntries();
     renderAll();
 }
+
+let lastLoaded = 0;
 
 function showDashboard() {
     document.body.classList.add('connected');
@@ -47,28 +44,17 @@ function showDashboard() {
     document.getElementById('dashboard').classList.add('active');
 }
 
-function handleSetup(event) {
+function handleSignIn(event) {
     event.preventDefault();
-    const url = document.getElementById('setup-url').value.trim();
-    const password = document.getElementById('setup-secret').value.trim();
+    const email = document.getElementById('signin-email').value.trim();
+    const password = document.getElementById('signin-password').value;
+    if (!email || !password) return showError('Please enter your email and password');
 
-    if (!url || !password) {
-        showError('Please enter both the Web App URL and password');
-        return;
-    }
-
-    runAction(submitButton(event), 'Connecting…', async () => {
-        apiUrl = url;
-        secret = password;
-        try {
-            await loadData();
-        } catch (err) {
-            apiUrl = '';
-            secret = '';
-            throw new Error('Could not connect: ' + err.message);
-        }
-        storageSet('tracker_apiUrl', apiUrl);
-        storageSet('tracker_secret', secret);
+    runAction(submitButton(event), 'Signing in…', async () => {
+        const { error } = await getSupabase().auth.signInWithPassword({ email, password });
+        if (error) throw new Error(error.message === 'Invalid login credentials' ? 'That email and password don\'t match' : error.message);
+        document.getElementById('signin-password').value = '';
+        await connectSupabase();
         showDashboard();
     });
 }
@@ -81,10 +67,7 @@ function handleRefresh(button) {
 }
 
 function clearConnection() {
-    storageRemove('tracker_apiUrl');
-    storageRemove('tracker_secret');
-    apiUrl = '';
-    secret = '';
+    backend = null;
     entries = [];
     trackers = [];
     categories = [];
@@ -99,11 +82,49 @@ function logout() {
         location.search = '';
         return;
     }
-    if (confirm('Disconnect from your Google Sheet? Your data stays in the sheet.')) {
+    if (!confirm('Sign out on this device? Your data stays saved.')) return;
+    stopLiveUpdates();
+    getSupabase().auth.signOut().finally(() => {
         clearConnection();
         document.getElementById('error-container').innerHTML = '';
-    }
+    });
 }
+
+// ---- Live updates ----
+
+// When something changes on another device (or from a shortcut), reload. Waits a moment so a
+// burst of changes (like adding sample data) only reloads once.
+let liveChannel = null;
+let liveTimer = null;
+
+function startLiveUpdates() {
+    stopLiveUpdates();
+    const sb = getSupabase();
+    liveChannel = sb.channel('tracker-changes');
+    ['entries', 'trackers', 'categories', 'marks'].forEach(table => {
+        liveChannel.on('postgres_changes', { event: '*', schema: 'public', table }, scheduleReload);
+    });
+    liveChannel.subscribe();
+}
+
+function stopLiveUpdates() {
+    if (liveChannel) getSupabase().removeChannel(liveChannel);
+    liveChannel = null;
+}
+
+function scheduleReload() {
+    clearTimeout(liveTimer);
+    liveTimer = setTimeout(() => {
+        // Don't redraw under an open form; try again once it's closed.
+        if (document.querySelector('dialog[open]')) return scheduleReload();
+        loadData().catch(() => {});
+    }, 800);
+}
+
+// Phones pause web pages in the background, so catch up when the app comes back.
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && backend && !isDemo && Date.now() - lastLoaded > 20000) scheduleReload();
+});
 
 // ---- Rendering ----
 
@@ -113,6 +134,7 @@ function sortEntries() {
 
 function renderAll() {
     renderStats();
+    renderToday();
     renderEntryTrackerOptions();
     renderEntryValueInputs();
     renderTallyPanel();
@@ -264,6 +286,7 @@ function renderStats() {
                 <span class="tile-top">
                     <span class="tile-avatar">${escapeHtml(t.name.trim().charAt(0).toUpperCase())}</span>
                     <span class="tile-name">${escapeHtml(t.name)}</span>
+                    ${t.timing !== 'days' && entries.some(e => e.tracker === t.name && e.date === today) ? '<span class="tile-done" title="Logged today">✓</span>' : ''}
                     <span class="tile-week" title="${t.timing === 'days' ? 'Days in the last 7' : 'Entries in the last 7 days'}">${weekLabel}</span>
                 </span>
                 <span class="tile-bottom">
@@ -281,12 +304,159 @@ function renderStats() {
     }).join('');
 }
 
+// ---- What's left today, and what's been logged ----
+
+// Is this something to log every day? Check-ins, daily totals and "I just didn't log it"
+// trackers are; "it didn't happen" ones and day trackers aren't; otherwise it goes by whether
+// it was logged on at least half of the last two weeks. (Quick.gs decides the same way for
+// the widget and shortcuts.)
+function isEverydayTracker(t) {
+    if (t.timing === 'days') return false;
+    if (t.feelings || t.missing === 'unknown') return true;
+    if (t.missing === 'zero') return false;
+    if (t.tally) return true;
+    const today = localDateString(new Date());
+    const from = addDays(today, -14);
+    const days = new Set(entries.filter(e => e.tracker === t.name && e.date >= from && e.date < today).map(e => e.date));
+    return days.size >= 7;
+}
+
+function pendingTrackers() {
+    const today = localDateString(new Date());
+    return trackersByCategory().flatMap(g => g.trackers)
+        .filter(t => isEverydayTracker(t) && !entries.some(e => e.tracker === t.name && e.date === today));
+}
+
+function renderToday() {
+    const today = localDateString(new Date());
+    const strip = document.getElementById('todo-strip');
+    const everyday = trackers.filter(isEverydayTracker);
+    const pending = pendingTrackers();
+    strip.hidden = !everyday.length;
+    strip.classList.toggle('done', !pending.length);
+    strip.innerHTML = pending.length ? `
+        <span class="todo-label">Still to log today</span>
+        <span class="todo-chips">
+            ${pending.map(t => `<button type="button" class="chip-btn" style="--cat: ${categoryColor(t.category)}" data-name="${escapeHtml(t.name)}" onclick="selectTrackerForEntry(this.dataset.name)">${escapeHtml(t.name)}</button>`).join('')}
+        </span>
+    ` : '<span class="todo-label">✓ All caught up for today</span>';
+
+    // Today's entries, newest first, each opening its details (to edit or delete).
+    const todays = entries
+        .filter(e => e.date === today && !isEpisode(e))
+        .sort((a, b) => (b.start || b.created).localeCompare(a.start || a.created));
+    document.getElementById('today-card').hidden = !todays.length;
+    document.getElementById('today-entries').innerHTML = todays.map(e => `
+        <button type="button" class="today-entry" style="--cat: ${categoryColor(e.category)}" data-id="${escapeHtml(e.id)}" onclick="openEntry(this.dataset.id)">
+            <span class="today-dot"></span>
+            <span class="today-name">${escapeHtml(e.tracker)}</span>
+            <span class="today-value">${escapeHtml(entrySummary(e))}</span>
+            <span class="today-time">${e.start ? escapeHtml(formatTime(parseLocalDateTime(e.end || e.start))) : ''}</span>
+        </button>
+    `).join('');
+}
+
+// "Calm 4, Anxious 2" for check-ins, otherwise "5 km · 30 mins".
+function entrySummary(e) {
+    if (isCheckIn(e)) return e.values.filter(v => v.field !== COPING_FIELD).map(v => `${v.field} ${formatNumber(v.value)}`).join(', ');
+    return e.values.map(v => (e.values.length > 1 && v.field ? `${v.field} ` : '') + formatValue(v.value, v.unit)).join(' · ');
+}
+
+function openEntry(id) {
+    const entry = entries.find(e => e.id === id);
+    if (entry) openEntryDialog({ entry, episode: isEpisode(entry) });
+}
+
+// ---- The log sheet ----
+
+// Opens the log sheet for a tracker, starting fresh at "now".
 function selectTrackerForEntry(name) {
+    const tracker = trackers.find(t => t.name === name);
+    if (!tracker) return;
+    const dialog = document.getElementById('log-dialog');
     document.getElementById('entry-name').value = name;
+    document.getElementById('entry-date').value = localDateString(new Date());
+    document.getElementById('entry-notes').value = '';
+    document.getElementById('entry-more').open = false;
+    dialog.querySelector('.dialog-message').innerHTML = '';
+    dialog.style.setProperty('--cat', categoryColor(tracker.category));
+    document.getElementById('log-avatar').textContent = tracker.name.trim().charAt(0).toUpperCase();
+    document.getElementById('log-title').textContent = tracker.name;
+    const last = entries.find(e => e.tracker === name);
+    document.getElementById('log-sub').textContent = tracker.timing === 'days' ? ''
+        : last ? `Last: ${entrySummary(last)} · ${relativeDay(last.date)}` : 'Not logged yet';
+    renderedValueInputsFor = undefined;
     renderEntryValueInputs();
-    const firstInput = document.querySelector('#entry-values input');
-    document.getElementById('quick-add').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    if (firstInput) firstInput.focus({ preventScroll: true });
+    if (!dialog.open) dialog.showModal();
+}
+
+function closeLogDialog() {
+    const dialog = document.getElementById('log-dialog');
+    if (dialog.open) dialog.close();
+}
+
+function openEntryMore() {
+    document.getElementById('entry-more').open = true;
+}
+
+// The amounts logged most often lately, smallest first, to offer as one-tap picks.
+function commonValues(tracker) {
+    const counts = new Map();
+    entries.filter(e => e.tracker === tracker.name).slice(0, 40).forEach(e => {
+        const v = e.values[0];
+        if (v && v.value > 0) counts.set(v.value, (counts.get(v.value) || 0) + 1);
+    });
+    const common = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 4).map(c => c[0]);
+    if (tracker.tally) return [...new Set([1, 2, 3].concat(common))].sort((a, b) => a - b).slice(0, 5);
+    return common.sort((a, b) => a - b);
+}
+
+// A scale's numbers ("1-5" → 1…5), when there are few enough to show as buttons.
+function scaleSteps(unit) {
+    const bounds = scaleBounds(unit);
+    if (!bounds || !Number.isInteger(bounds[0]) || !Number.isInteger(bounds[1]) || bounds[1] - bounds[0] > 10 || bounds[1] <= bounds[0]) return null;
+    return Array.from({ length: bounds[1] - bounds[0] + 1 }, (_, i) => bounds[0] + i);
+}
+
+// Trackers with one value to give can be logged with a single tap: every step of a scale, or
+// the amounts you usually log. (Time spans already have their one value, the time, filled in.)
+function quickPicksFor(tracker) {
+    if (!tracker || tracker.feelings || tracker.timing !== 'moment' || tracker.fields.length !== 1) return null;
+    if (tracker.tally && tallyMode === 'set') return null;
+    const field = tracker.fields[0];
+    const steps = scaleSteps(field.unit);
+    if (steps) return { scale: true, picks: steps.map(n => ({ value: n, label: String(n) })) };
+    const common = commonValues(tracker);
+    if (!common.length) return null;
+    return { scale: false, picks: common.map(n => ({ value: n, label: tracker.tally ? `+${formatNumber(n)}` : formatValue(n, field.unit) })) };
+}
+
+function renderQuickPicks() {
+    const tracker = selectedTracker();
+    const quick = quickPicksFor(tracker);
+    const container = document.getElementById('quick-picks');
+    container.hidden = !quick;
+    container.classList.toggle('scale', Boolean(quick && quick.scale));
+    container.innerHTML = quick ? quick.picks.map(p =>
+        `<button type="button" class="quick-pick" onclick="pickQuick(${p.value}, this)">${escapeHtml(p.label)}</button>`).join('') : '';
+    return quick;
+}
+
+// One tap: fills in the value and saves, with whatever day and time the sheet is set to.
+function pickQuick(value, button) {
+    const input = document.querySelector('#entry-values input');
+    if (!input) return;
+    input.value = value;
+    handleAddEntry({ preventDefault() {}, submitter: button });
+}
+
+// For scale values in the form (like Severity 1-10): tap a number, tap again to clear it.
+function pickScaleValue(button, value) {
+    const input = button.parentElement.querySelector('input');
+    const clearing = input.value !== '' && Number(input.value) === value;
+    input.value = clearing ? '' : value;
+    input.dataset.auto = '';
+    button.parentElement.querySelectorAll('.scale-btn').forEach(b => b.classList.toggle('active', !clearing && b === button));
 }
 
 function trackersByCategory() {
@@ -320,15 +490,24 @@ function renderEntryValueInputs() {
     renderedValueInputsFor = key;
 
     const container = document.getElementById('entry-values');
-    container.innerHTML = tracker ? tracker.fields.map((f, i) => `
+    container.innerHTML = tracker ? tracker.fields.map((f, i) => {
+        const label = escapeHtml(capitalize(fieldLabel(f) || 'Value'));
+        const steps = scaleSteps(f.unit);
+        return steps ? `
+        <div class="form-group scale-group">
+            <label data-label="${label}">${label}</label>
+            <div class="scale-picker wrap">
+                <input type="number" data-field-index="${i}" hidden>
+                ${steps.map(n => `<button type="button" class="scale-btn" onclick="pickScaleValue(this, ${n})">${n}</button>`).join('')}
+            </div>
+        </div>` : `
         <div class="form-group">
-            <label data-label="${escapeHtml(capitalize(fieldLabel(f) || 'Value'))}">${escapeHtml(capitalize(fieldLabel(f) || 'Value'))}</label>
-            <input type="number" step="any" data-field-index="${i}" placeholder="0" oninput="this.dataset.auto = ''">
-        </div>
-    `).join('') : '';
+            <label data-label="${label}">${label}</label>
+            <input type="number" step="any" inputmode="decimal" data-field-index="${i}" placeholder="0" oninput="this.dataset.auto = ''">
+        </div>`;
+    }).join('') : '';
     tallyMode = 'add';
     feelingSelections = new Map();
-    copingRating = null;
     setUpTimingFields(tracker);
     renderTallyPanel();
     renderFeelingsFields();
@@ -336,40 +515,44 @@ function renderEntryValueInputs() {
 
 // ---- Feelings check-ins ----
 
-let feelingSelections = new Map(); // feeling -> intensity (1-5)
-let copingRating = null;
+let feelingSelections = new Map(); // feeling -> intensity (1 = mild, 5 = strong)
 
-function scalePicker(value, onPick, label) {
-    return [1, 2, 3, 4, 5].map(n => `
-        <button type="button" class="scale-btn${value === n ? ' active' : ''}" aria-pressed="${value === n}"
-            aria-label="${escapeHtml(label)} ${n} of 5" onclick="${onPick}(${n})">${n}</button>
-    `).join('');
-}
-
-// Shows the feeling chips (and hides the plain number inputs) for check-in trackers.
+// Shows the feeling chips, in positive and negative groups (and hides the plain number
+// inputs), for check-in trackers.
 function renderFeelingsFields() {
     const tracker = selectedTracker();
     const feelings = Boolean(tracker && tracker.feelings);
     document.getElementById('feelings-fields').hidden = !feelings;
-    document.getElementById('entry-values').hidden = feelings;
     if (!feelings) return;
 
-    document.getElementById('feeling-chips').innerHTML = feelingNames(tracker).map(name => `
-        <button type="button" class="feeling-chip${isUnpleasant(name) ? ' unpleasant' : ''}${feelingSelections.has(name) ? ' selected' : ''}"
-            aria-pressed="${feelingSelections.has(name)}" data-name="${escapeHtml(name)}" onclick="toggleFeeling(this.dataset.name)">${escapeHtml(name)}</button>
-    `).join('') + '<button type="button" class="feeling-chip add" onclick="addFeeling()">+ Other</button>';
-
-    document.getElementById('feeling-intensities').innerHTML = [...feelingSelections].map(([name, value]) => `
-        <div class="feeling-row">
-            <span class="feeling-name${isUnpleasant(name) ? ' unpleasant' : ''}">${escapeHtml(name)}</span>
-            <div class="scale-picker small" data-name="${escapeHtml(name)}">
-                ${[1, 2, 3, 4, 5].map(n => `<button type="button" class="scale-btn${value === n ? ' active' : ''}" aria-pressed="${value === n}"
-                    aria-label="${escapeHtml(name)} intensity ${n} of 5" onclick="setFeelingIntensity(this.parentElement.dataset.name, ${n})">${n}</button>`).join('')}
+    const names = feelingNames(tracker);
+    const chip = name => `
+        <button type="button" class="feeling-chip${isNegativeFeeling(tracker, name) ? ' unpleasant' : ''}${feelingSelections.has(name) ? ' selected' : ''}"
+            aria-pressed="${feelingSelections.has(name)}" data-name="${escapeHtml(name)}" onclick="toggleFeeling(this.dataset.name)">${escapeHtml(name)}</button>`;
+    const group = (valence, title) => `
+        <div class="feeling-group ${valence}">
+            <div class="feeling-group-title">${title}</div>
+            <div class="feeling-chips">
+                ${names.filter(n => feelingValence(tracker, n) === valence).map(chip).join('')}
+                <button type="button" class="feeling-chip add" onclick="addFeeling('${valence}')">+ Add</button>
             </div>
-        </div>
-    `).join('');
-    document.getElementById('coping-group').hidden = !tracker.fields.some(f => f.name === COPING_FIELD);
-    document.getElementById('coping-picker').innerHTML = scalePicker(copingRating, 'setCoping', 'Manageable');
+        </div>`;
+    document.getElementById('feeling-groups').innerHTML = group('positive', 'Positive') + group('negative', 'Negative');
+
+    // Selected feelings, positive first, each with how strong it is.
+    const selected = [...feelingSelections].sort((a, b) =>
+        (isNegativeFeeling(tracker, a[0]) ? 1 : 0) - (isNegativeFeeling(tracker, b[0]) ? 1 : 0));
+    document.getElementById('feeling-intensities').innerHTML = selected.length ? `
+        <div class="intensity-caption"><span>How strong?</span><span class="scale-ends-inline"><span>Mild</span><span>Strong</span></span></div>
+        ${selected.map(([name, value]) => `
+            <div class="feeling-row">
+                <span class="feeling-name${isNegativeFeeling(tracker, name) ? ' unpleasant' : ''}">${escapeHtml(name)}</span>
+                <div class="scale-picker small ${isNegativeFeeling(tracker, name) ? 'negative' : 'positive'}" data-name="${escapeHtml(name)}">
+                    ${[1, 2, 3, 4, 5].map(n => `<button type="button" class="scale-btn${value === n ? ' active' : ''}" aria-pressed="${value === n}"
+                        aria-label="${escapeHtml(name)} intensity ${n} of 5" onclick="setFeelingIntensity(this.parentElement.dataset.name, ${n})">${n}</button>`).join('')}
+                </div>
+            </div>
+        `).join('')}` : '';
 }
 
 function toggleFeeling(name) {
@@ -383,15 +566,11 @@ function setFeelingIntensity(name, value) {
     renderFeelingsFields();
 }
 
-function setCoping(value) {
-    copingRating = copingRating === value ? null : value;
-    renderFeelingsFields();
-}
-
-// Adds a feeling to the check-in's list (saved on the tracker) and selects it.
-function addFeeling() {
+// Adds a feeling to the check-in's list (saved on the tracker, as positive or negative) and
+// selects it.
+function addFeeling(valence) {
     const tracker = selectedTracker();
-    const name = (prompt('Add a feeling to your list:') || '').trim();
+    const name = (prompt(`Add a ${valence} feeling to your list:`) || '').trim();
     if (!name) return;
     const existing = tracker.fields.find(f => f.name.toLowerCase() === name.toLowerCase());
     if (existing) {
@@ -399,8 +578,7 @@ function addFeeling() {
         renderFeelingsFields();
         return;
     }
-    const coping = tracker.fields.filter(f => f.name === COPING_FIELD);
-    const fields = tracker.fields.filter(f => f.name !== COPING_FIELD).concat([{ name, unit: '1-5' }], coping);
+    const fields = tracker.fields.concat([{ name, unit: '1-5', valence }]);
     runAction(null, '', async () => {
         const saved = await api('saveTracker', { originalName: tracker.name, tracker: { ...tracker, fields } });
         trackers = trackers.map(t => (t.name === tracker.name ? saved : t));
@@ -408,7 +586,7 @@ function addFeeling() {
         renderedValueInputsFor = JSON.stringify(saved); // keep the current selections
         renderAll();
         renderFeelingsFields();
-        showSuccess(`✓ Added "${name}" to your feelings`);
+        showSuccess(`✓ Added "${name}" to your ${valence} feelings`);
     });
 }
 
@@ -439,6 +617,8 @@ function formatTotals(tracker, totals) {
 
 function setTallyMode(mode) {
     tallyMode = mode;
+    // Setting a total is usually for a day you forgot, so show the date.
+    if (mode === 'set') openEntryMore();
     renderTallyPanel();
 }
 
@@ -451,14 +631,29 @@ function renderTallyPanel() {
     const timing = tracker ? tracker.timing : 'moment';
     const span = timing === 'span';
 
+    const more = document.getElementById('entry-more');
     document.getElementById('tally-panel').hidden = !tally;
     document.getElementById('moment-fields').hidden = timing === 'days' || (span && !setting);
     document.getElementById('span-fields').hidden = !span || setting;
+    document.getElementById('span-brief').hidden = !span || setting || more.open;
     document.getElementById('days-fields').hidden = timing !== 'days';
+    document.getElementById('days-range').hidden = timing !== 'days';
     document.getElementById('entry-time-group').hidden = setting;
-    document.getElementById('entry-submit').textContent = setting ? "Set day's total"
+    document.getElementById('entry-more-label').textContent = timing === 'days' ? 'Log a past one, or add a note'
+        : span && !setting ? 'Change the times, add a note'
+            : 'Different day or time, add a note';
+    const quick = renderQuickPicks();
+    const feelings = Boolean(tracker && tracker.feelings);
+    // A scale's buttons cover every answer, so there's nothing left to type or submit; day
+    // trackers use their Start and End buttons unless a past one is being entered.
+    const picksOnly = Boolean(quick && quick.scale);
+    document.getElementById('entry-values').hidden = feelings || picksOnly;
+    const submit = document.getElementById('entry-submit');
+    submit.hidden = picksOnly || (timing === 'days' && !more.open);
+    submit.textContent = setting ? "Set day's total"
         : timing === 'days' ? 'Save'
-            : tracker && tracker.feelings ? 'Save check-in' : 'Add entry';
+            : feelings ? 'Save check-in'
+                : quick ? 'Add a different amount' : 'Add entry';
     renderEpisodePanel(tracker);
     document.querySelectorAll('#entry-values label').forEach(label => {
         label.textContent = setting ? `Day's total: ${label.dataset.label}` : label.dataset.label;
@@ -477,9 +672,6 @@ function renderTallyPanel() {
     document.querySelectorAll('#entry-values input').forEach(input => {
         input.placeholder = setting ? String(totals[input.dataset.fieldIndex]) : '0';
     });
-    document.getElementById('tally-quick').innerHTML = tracker.fields.length === 1
-        ? [1, 2].map(n => `<button type="button" class="btn btn-small btn-secondary" onclick="quickTally(${n}, this)">+${n}</button>`).join('')
-        : '';
 }
 
 // For day trackers: whether one is going on now (with buttons to end it), or buttons to
@@ -533,17 +725,15 @@ function renderEpisodePanel(tracker) {
     `);
 }
 
-// Logs an amount straight away. From the form it goes on the form's day; from an Overview
-// card (which passes the tracker's name) it goes on today.
+// Logs an amount straight away, now, from an Overview card's +1 button.
 function quickTally(amount, button, name) {
-    const tracker = name ? trackers.find(t => t.name === name) : selectedTracker();
+    const tracker = trackers.find(t => t.name === name);
     if (!tracker) return;
     const field = tracker.fields[0];
-    const today = localDateString(new Date());
-    const date = name ? today : document.getElementById('entry-date').value || today;
+    const date = localDateString(new Date());
     logEntry(button, '', {
         date,
-        start: date === today ? toLocalDateTime(new Date()) : `${date}T12:00`,
+        start: toLocalDateTime(new Date()),
         end: '',
         tracker: tracker.name,
         notes: '',
@@ -559,6 +749,7 @@ function setUpTimingFields(tracker) {
     const span = tracker && tracker.timing === 'span';
     document.getElementById('moment-fields').hidden = span;
     document.getElementById('span-fields').hidden = !span;
+    document.getElementById('span-brief').hidden = !span;
     if (tracker && tracker.timing === 'days') {
         // A new episode starting today, or a past one if you fill in both days.
         document.getElementById('episode-start').value = localDateString(new Date());
@@ -737,7 +928,7 @@ function handleAddEntry(event) {
         return;
     }
 
-    const values = tracker.feelings ? feelingValues(tracker) : [...document.querySelectorAll('#entry-values input')]
+    const values = tracker.feelings ? feelingValues() : [...document.querySelectorAll('#entry-values input')]
         .filter(input => input.value.trim() !== '')
         .map(input => {
             const index = Number(input.dataset.fieldIndex);
@@ -775,7 +966,7 @@ function handleAddEntry(event) {
     }
 
     logEntry(submitButton(event), 'Adding…', { date, start, end, tracker: tracker.name, notes, values: values.map(stripIndex) },
-        `✓ Added ${tracker.name} entry`, true);
+        `✓ ${tracker.name}: ${tracker.feelings ? values.map(v => `${v.field} ${v.value}`).join(', ') : values.map(v => formatValue(v.value, v.unit)).join(' · ')}`);
 }
 
 // A day episode from the form: first day, and last day unless it's still going.
@@ -796,14 +987,12 @@ function saveEpisode(event, tracker, values, notes) {
         tracker: tracker.name,
         notes,
         values: values.map(stripIndex)
-    }, last ? `✓ Logged ${tracker.name}, ${plural(daysBetween(first, last) + 1, 'day')}` : `✓ ${tracker.name} started`, true);
+    }, last ? `✓ Logged ${tracker.name}, ${plural(daysBetween(first, last) + 1, 'day')}` : `✓ ${tracker.name} started`);
 }
 
-// A check-in's values: each selected feeling with its intensity, plus the coping rating.
-function feelingValues(tracker) {
-    const values = [...feelingSelections].map(([name, value]) => ({ index: -1, field: name, unit: '1-5', value }));
-    if (copingRating) values.push({ index: -1, field: COPING_FIELD, unit: '1-5', value: copingRating });
-    return values;
+// A check-in's values: each selected feeling with its intensity.
+function feelingValues() {
+    return [...feelingSelections].map(([name, value]) => ({ index: -1, field: name, unit: '1-5', value }));
 }
 
 function stripIndex({ index, ...value }) {
@@ -839,32 +1028,32 @@ function setDayTotal(event, tracker, values, notes) {
         tracker: tracker.name,
         notes: `Set day's total to ${formatTotals(tracker, target)}${notes ? `. ${notes}` : ''}`,
         values: changes.map(stripIndex)
-    }, `✓ ${tracker.name} set to ${formatTotals(tracker, target)}`, true);
+    }, `✓ ${tracker.name} set to ${formatTotals(tracker, target)}`);
 }
 
-// Saves an entry and updates everything. With resetForm, clears the form afterwards; tally
-// trackers stay selected so you can keep adding to them.
-function logEntry(button, busyText, entry, message, resetForm) {
+// Saves an entry and updates everything. The log sheet closes, and the confirmation offers
+// to undo it.
+function logEntry(button, busyText, entry, message) {
     return runAction(button, busyText, async () => {
         const saved = await api('addEntry', { entry });
         entries.push(saved);
         sortEntries();
-        if (resetForm) {
-            document.getElementById('entry-notes').value = '';
-            const tracker = trackers.find(t => t.name === entry.tracker);
-            feelingSelections = new Map();
-            copingRating = null;
-            if (tracker && tracker.tally) {
-                document.querySelectorAll('#entry-values input').forEach(input => {
-                    input.value = '';
-                    input.dataset.auto = '';
-                });
-            } else {
-                document.getElementById('entry-name').value = '';
-            }
-        }
+        closeLogDialog();
+        feelingSelections = new Map();
         renderAll();
-        showSuccess(message);
+        showSuccess(message, { label: 'Undo', run: () => undoEntry(saved.id) });
+    });
+}
+
+// Takes back an entry that was just logged.
+function undoEntry(id) {
+    const entry = entries.find(e => e.id === id);
+    if (!entry) return;
+    runAction(null, '', async () => {
+        await api('deleteEntry', { id });
+        entries = entries.filter(e => e.id !== id);
+        renderAll();
+        showSuccess(`Removed that ${entry.tracker} entry`);
     });
 }
 
@@ -885,27 +1074,20 @@ function deleteEntry(id, button, busyText = '', onDeleted) {
 
 const isDemo = new URLSearchParams(location.search).has('demo');
 
-// Loads the demo backend (the real Code.gs on a fake sheet) in a hidden iframe so its globals
-// don't clash with the app's, then routes the app's requests to it.
-function startDemo() {
-    return new Promise((resolve, reject) => {
-        const frame = document.createElement('iframe');
-        frame.hidden = true;
-        frame.srcdoc = ['dev/gas-mock.js', 'apps-script/Code.gs', 'dev/demo.js']
-            .map(src => `<script src="${src}"><\/script>`).join('');
-        frame.onload = () => {
-            const backend = frame.contentWindow;
-            if (!backend.demoFetch) return reject(new Error('The demo failed to load'));
-            window.fetch = backend.demoFetch;
-            apiUrl = 'demo';
-            secret = backend.DEMO_SECRET;
-            resolve();
-        };
-        document.body.appendChild(frame);
-    });
+// Demo mode: the real backend rules on an in-memory database filled with sample data.
+async function startDemo() {
+    backend = TrackerBackend.makeBackend(TrackerBackend.makeMemoryDb(), { sample: TrackerSample });
+    await backend.list();
+    await backend.addSampleData();
 }
 
-// Shows the loading screen while connecting with saved (or demo) details.
+async function connectSupabase() {
+    backend = TrackerBackend.makeBackend(makeSupabaseDb(getSupabase()), { sample: TrackerSample });
+    await loadData();
+    startLiveUpdates();
+}
+
+// Shows the loading screen while connecting.
 function startWith(connect) {
     document.getElementById('setup-screen').style.display = 'none';
     document.getElementById('loading-screen').hidden = false;
@@ -918,12 +1100,17 @@ function startWith(connect) {
         .finally(() => { document.getElementById('loading-screen').hidden = true; });
 }
 
+document.getElementById('signin-form').hidden = !supabaseReady();
+document.getElementById('setup-missing').hidden = supabaseReady();
+
 if (isDemo) {
     document.getElementById('demo-banner').hidden = false;
     startWith(async () => {
         await startDemo();
         await loadData();
     });
-} else if (apiUrl && secret) {
-    startWith(loadData);
+} else if (supabaseReady()) {
+    getSupabase().auth.getSession().then(({ data }) => {
+        if (data.session) startWith(connectSupabase);
+    });
 }

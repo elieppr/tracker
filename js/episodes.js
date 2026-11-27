@@ -161,6 +161,7 @@ function endEpisode(id, lastDay, button, onDone) {
         const updated = await api('updateEntry', { id, changes: { end: `${addDays(lastDay, 1)}T00:00` } });
         entries = entries.map(x => (x.id === id ? updated : x));
         if (onDone) onDone();
+        closeLogDialog();
         renderAll();
         showSuccess(`✓ ${e.tracker} ended after ${plural(episodeLength(updated), 'day')}`);
     });

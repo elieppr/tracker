@@ -148,9 +148,10 @@ function divergingColor(score) {
 // A check-in's overall tone: pleasant feelings count up and unpleasant ones down, weighted by
 // how strong they were, so "Anxious 4" is quite negative and "Anxious 3 + Calm 3" is neutral.
 function checkInScore(e) {
+    const tracker = trackers.find(t => t.name === e.tracker);
     const feelings = e.values.filter(v => v.field !== COPING_FIELD);
     if (!feelings.length) return 0;
-    const net = feelings.reduce((sum, v) => sum + (isUnpleasant(v.field) ? -v.value : v.value), 0);
+    const net = feelings.reduce((sum, v) => sum + (isNegativeFeeling(tracker, v.field) ? -v.value : v.value), 0);
     return net / (5 * feelings.length);
 }
 
@@ -521,13 +522,131 @@ function openEntryDialog(item) {
     `;
     const dialog = document.getElementById('entry-dialog');
     dialog.querySelector('.dialog-message').innerHTML = '';
+    editingEntry = e.id;
+    showEntryEdit(false);
+    document.getElementById('entry-dialog-edit').onclick = () => showEntryEdit(true);
     document.getElementById('entry-dialog-delete').onclick = event =>
         deleteEntry(e.id, event.currentTarget, 'Deleting…', () => closeDialog('entry-dialog'));
     // Ongoing day episodes can be ended from here.
     const endButton = document.getElementById('entry-dialog-end');
     endButton.hidden = !(item.episode && !e.end);
     endButton.onclick = event => endEpisode(e.id, localDateString(new Date()), event.currentTarget, () => closeDialog('entry-dialog'));
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
+}
+
+// ---- Editing an entry ----
+
+let editingEntry = null; // id of the entry open in the entry dialog
+
+// The values to show when editing: one per value the tracker records (filled in where the
+// entry has it), plus any the entry has that the tracker no longer does.
+function entryEditRows(e, tracker) {
+    const rows = [];
+    const used = new Set();
+    (tracker ? tracker.fields : []).forEach(f => {
+        if (tracker.feelings && f.name === COPING_FIELD) return;
+        const v = tracker.fields.length === 1 ? e.values[0] : e.values.find(x => x.field === f.name);
+        if (v) used.add(v);
+        rows.push({ field: f.name, unit: f.unit, value: v ? v.value : '' });
+    });
+    e.values.forEach(v => {
+        if (!used.has(v) && v.field !== COPING_FIELD) rows.push({ field: v.field, unit: v.unit, value: v.value });
+    });
+    return rows;
+}
+
+// Switches the entry dialog between showing the entry and editing it.
+function showEntryEdit(on) {
+    const e = entries.find(x => x.id === editingEntry);
+    on = Boolean(on && e);
+    document.getElementById('entry-dialog-body').hidden = on;
+    document.getElementById('entry-dialog-actions').hidden = on;
+    document.getElementById('entry-edit-form').hidden = !on;
+    if (!on) return;
+
+    const tracker = trackers.find(t => t.name === e.tracker);
+    const checkIn = Boolean(tracker && tracker.feelings);
+    const rows = entryEditRows(e, tracker);
+    const valueInputs = rows.map(r => `
+        <div class="form-group">
+            <label>${escapeHtml(checkIn ? r.field : capitalize(fieldLabel({ name: r.field, unit: r.unit }) || 'Value'))}</label>
+            <input type="number" step="any" inputmode="decimal" class="edit-value" data-field="${escapeHtml(r.field)}" data-unit="${escapeHtml(r.unit)}"
+                value="${r.value}" ${checkIn ? 'min="1" max="5" placeholder="–"' : ''}>
+        </div>`).join('');
+
+    let when;
+    if (isEpisode(e)) {
+        when = `
+            <div class="form-row">
+                <div class="form-group"><label for="edit-first">First day</label><input id="edit-first" type="date" value="${episodeFirstDay(e)}"></div>
+                <div class="form-group"><label for="edit-last">Last day</label><input id="edit-last" type="date" value="${episodeLastDay(e) || ''}"></div>
+            </div>
+            <p class="hint episode-hint">Leave the last day empty if it's still going.</p>`;
+    } else if (e.end) {
+        when = `
+            <div class="form-row">
+                <div class="form-group"><label for="edit-start">Start</label><input id="edit-start" type="datetime-local" value="${escapeHtml(e.start)}"></div>
+                <div class="form-group"><label for="edit-end">End</label><input id="edit-end" type="datetime-local" value="${escapeHtml(e.end)}"></div>
+            </div>`;
+    } else {
+        when = `
+            <div class="form-row">
+                <div class="form-group"><label for="edit-date">Date</label><input id="edit-date" type="date" value="${escapeHtml(e.date)}"></div>
+                <div class="form-group"><label for="edit-time">Time</label><input id="edit-time" type="time" value="${e.start ? escapeHtml(e.start.slice(11, 16)) : ''}"></div>
+            </div>`;
+    }
+
+    document.getElementById('entry-edit-body').innerHTML = `
+        <h2>Edit ${escapeHtml(e.tracker)}</h2>
+        ${checkIn ? '<p class="hint edit-hint">How strong each feeling was, 1 (mild) to 5 (strong). Empty the ones you didn\'t feel.</p>' : ''}
+        <div class="form-row${checkIn ? ' edit-feelings' : ''}">${valueInputs}</div>
+        ${when}
+        <div class="form-group">
+            <label for="edit-notes">Notes</label>
+            <input id="edit-notes" type="text" value="${escapeHtml(e.notes)}" placeholder="Optional">
+        </div>`;
+}
+
+function handleSaveEntryEdit(event) {
+    event.preventDefault();
+    const e = entries.find(x => x.id === editingEntry);
+    if (!e) return;
+    const value = id => document.getElementById(id).value;
+
+    const values = [...document.querySelectorAll('#entry-edit-body .edit-value')]
+        .filter(input => input.value.trim() !== '')
+        .map(input => ({ field: input.dataset.field, unit: input.dataset.unit, value: Number(input.value) }));
+    const changes = { values, notes: value('edit-notes').trim() };
+
+    if (isEpisode(e)) {
+        const first = value('edit-first');
+        const last = value('edit-last');
+        if (!first) return showError('Please pick the first day');
+        if (last && last < first) return showError("The last day can't be before the first");
+        Object.assign(changes, { date: first, start: `${first}T00:00`, end: last ? `${addDays(last, 1)}T00:00` : '' });
+    } else if (e.end) {
+        const start = value('edit-start');
+        const end = value('edit-end');
+        if (!start || !end) return showError('Enter a start and an end time');
+        if (end <= start) return showError('The end has to be after the start');
+        Object.assign(changes, { date: end.slice(0, 10), start: start.slice(0, 16), end: end.slice(0, 16) });
+        if (!values.length) return showError('Please enter a value');
+    } else {
+        const date = value('edit-date');
+        const time = value('edit-time');
+        if (!date) return showError('Please pick a date');
+        if (!values.length) return showError('Please enter a value');
+        Object.assign(changes, { date, start: time ? `${date}T${time.slice(0, 5)}` : '' });
+    }
+
+    runAction(submitButton(event), 'Saving…', async () => {
+        const updated = await api('updateEntry', { id: e.id, changes });
+        entries = entries.map(x => (x.id === e.id ? updated : x));
+        sortEntries();
+        closeDialog('entry-dialog');
+        renderAll();
+        showSuccess(`✓ Updated ${updated.tracker}`);
+    });
 }
 
 (function setUpHourlyInteractions() {
@@ -745,7 +864,8 @@ function renderTimelineEntry(e) {
     return `
         <div class="tl-entry">
             <span class="tl-dot" style="background: ${categoryColor(e.category)}"></span>
-            <div class="tl-body">
+            <div class="tl-body" role="button" tabindex="0" title="Open this entry" data-id="${escapeHtml(e.id)}" onclick="openEntry(this.dataset.id)"
+                onkeydown="if (event.key === 'Enter') openEntry(this.dataset.id)">
                 <div class="tl-top">
                     ${e.start ? `<span class="tl-time">${escapeHtml(formatEntryTime(e))}</span>` : ''}
                     <span class="tl-name">${escapeHtml(e.tracker)}</span>

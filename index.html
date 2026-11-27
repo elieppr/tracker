@@ -42,7 +42,7 @@
                 <button class="tab-btn" onclick="switchTab('insights', this)">Insights</button>
                 <button class="tab-btn" onclick="switchTab('manage', this)">Manage</button>
             </nav>
-            <button class="btn btn-ghost btn-small refresh-btn connected-only" onclick="handleRefresh(this)" title="Reload data from your Google Sheet">
+            <button class="btn btn-ghost btn-small refresh-btn connected-only" onclick="handleRefresh(this)" title="Reload your data">
                 <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
                 <span class="refresh-label">Refresh</span>
             </button>
@@ -61,22 +61,21 @@
         </div>
 
         <div id="setup-screen" class="setup-screen">
-            <h1>Connect your tracker</h1>
-            <p class="setup-intro">Your entries are saved in your own Google Sheet. Paste the details from your sheet's Apps Script below.</p>
-            <form onsubmit="handleSetup(event)">
+            <h1>Sign in</h1>
+            <p class="setup-intro">Your entries are saved in your own private database, and you can use the app on your phone and computer at the same time.</p>
+            <form id="signin-form" onsubmit="handleSignIn(event)">
                 <div class="form-group">
-                    <label for="setup-url">Web app URL</label>
-                    <input id="setup-url" type="url" placeholder="https://script.google.com/macros/s/.../exec">
-                    <p>From Deploy &gt; Manage deployments in your sheet's Apps Script.</p>
+                    <label for="signin-email">Email</label>
+                    <input id="signin-email" type="email" autocomplete="username" inputmode="email">
                 </div>
                 <div class="form-group">
-                    <label for="setup-secret">Password</label>
-                    <input id="setup-secret" type="password">
-                    <p>The SECRET you set in Script Properties.</p>
+                    <label for="signin-password">Password</label>
+                    <input id="signin-password" type="password" autocomplete="current-password">
                 </div>
-                <button type="submit" class="btn btn-block">Connect</button>
+                <button type="submit" class="btn btn-block">Sign in</button>
             </form>
-            <p class="setup-demo">No sheet yet? <a href="?demo">Try it with sample data</a></p>
+            <p class="setup-intro" id="setup-missing" hidden>This copy of the app isn't connected to a database yet. Follow <strong>SETUP.md</strong> to create one (it's free), then add its details to <code>js/config.js</code>.</p>
+            <p class="setup-demo">Just looking? <a href="?demo">Try it with sample data</a></p>
         </div>
 
         <div id="dashboard" class="dashboard">
@@ -91,112 +90,17 @@
                     <div class="stats-grid" id="stats-grid"></div>
                 </div>
 
-                <div class="overview-grid">
-                    <div class="card quick-add" id="quick-add">
-                        <h2 class="card-title">
-                            <span class="title-icon"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span>
-                            Log an entry
-                        </h2>
-                        <form onsubmit="handleAddEntry(event)">
-                            <div class="form-group">
-                                <label for="entry-name">Tracker</label>
-                                <select id="entry-name" onchange="renderEntryValueInputs()">
-                                    <option value="">Select a tracker...</option>
-                                </select>
-                            </div>
-                            <!-- Tally trackers: the day's total so far, quick adds, and add/set modes -->
-                            <div id="tally-panel" class="tally-panel" hidden>
-                                <div class="tally-head">
-                                    <div>
-                                        <div class="tally-label" id="tally-day-label">Today so far</div>
-                                        <div class="tally-total" id="tally-total"></div>
-                                    </div>
-                                    <div class="tally-quick" id="tally-quick"></div>
-                                </div>
-                                <div class="segmented tally-mode" role="group" aria-label="How to log">
-                                    <button type="button" class="seg-btn active" data-mode="add" onclick="setTallyMode('add')">Add to the day</button>
-                                    <button type="button" class="seg-btn" data-mode="set" onclick="setTallyMode('set')">Set day's total</button>
-                                </div>
-                            </div>
-                            <!-- Moments: a date and an optional time -->
-                            <div class="form-row" id="moment-fields">
-                                <div class="form-group">
-                                    <label for="entry-date">Date</label>
-                                    <input id="entry-date" type="date" onchange="renderTallyPanel()">
-                                </div>
-                                <div class="form-group" id="entry-time-group">
-                                    <label for="entry-time">Time</label>
-                                    <input id="entry-time" type="time">
-                                </div>
-                            </div>
-                            <!-- Time spans: any two of start, end and duration -->
-                            <div id="span-fields" hidden>
-                                <div class="form-group">
-                                    <label for="span-mode">Enter as</label>
-                                    <select id="span-mode" onchange="updateSpanFields()">
-                                        <option value="start-end">Start and end</option>
-                                        <option value="start-duration">Start and duration</option>
-                                        <option value="end-duration">End and duration</option>
-                                    </select>
-                                </div>
-                                <div class="form-group" id="span-start-group">
-                                    <label for="span-start">Start</label>
-                                    <input id="span-start" type="datetime-local" oninput="updateSpanSummary()">
-                                </div>
-                                <div class="form-group" id="span-end-group">
-                                    <label for="span-end">End</label>
-                                    <input id="span-end" type="datetime-local" oninput="updateSpanSummary()">
-                                </div>
-                                <div class="form-group" id="span-duration-group">
-                                    <label for="span-hours">Duration</label>
-                                    <div class="duration-inputs">
-                                        <input id="span-hours" type="number" min="0" step="1" oninput="updateSpanSummary()" aria-label="Hours">
-                                        <span>h</span>
-                                        <input id="span-minutes" type="number" min="0" max="59" step="5" oninput="updateSpanSummary()" aria-label="Minutes">
-                                        <span>m</span>
-                                    </div>
-                                </div>
-                                <p class="span-summary" id="span-summary"></p>
-                            </div>
-                            <!-- Day episodes: first and last day, or ongoing -->
-                            <div id="days-fields" hidden>
-                                <div class="episode-status" id="episode-status"></div>
-                                <div class="form-row">
-                                    <div class="form-group">
-                                        <label for="episode-start">First day</label>
-                                        <input id="episode-start" type="date">
-                                    </div>
-                                    <div class="form-group">
-                                        <label for="episode-end">Last day</label>
-                                        <input id="episode-end" type="date">
-                                    </div>
-                                </div>
-                                <p class="hint episode-hint">Leave the last day empty if it's still going.</p>
-                            </div>
-                            <!-- Feelings check-ins: pick feelings, how strong each is, and how manageable it felt -->
-                            <div id="feelings-fields" class="feelings-fields" hidden>
-                                <label class="feelings-label">How are you feeling? <span>Pick as many as fit</span></label>
-                                <div class="feeling-chips" id="feeling-chips"></div>
-                                <div class="feeling-intensities" id="feeling-intensities"></div>
-                                <div class="form-group coping-group" id="coping-group">
-                                    <label>How manageable did it feel? <span class="optional">Optional</span></label>
-                                    <div class="scale-picker" id="coping-picker"></div>
-                                    <div class="scale-ends"><span>Overwhelming</span><span>Very manageable</span></div>
-                                </div>
-                            </div>
-                            <div class="form-row" id="entry-values"></div>
-                            <div class="form-group">
-                                <label for="entry-notes">Notes</label>
-                                <input id="entry-notes" type="text" placeholder="Optional">
-                            </div>
-                            <button type="submit" class="btn btn-block" id="entry-submit">Add entry</button>
-                        </form>
-                    </div>
+                <div class="todo-strip" id="todo-strip" hidden></div>
 
-                    <div>
-                        <div class="section-title">Your trackers <span class="section-hint">Tap one to log it</span></div>
-                        <div class="tracker-tiles" id="tracker-tiles"></div>
+                <div class="section-title">Your trackers <span class="section-hint">Tap one to log it</span></div>
+                <div class="tracker-tiles" id="tracker-tiles"></div>
+
+                <div class="card today-card" id="today-card" hidden>
+                    <div class="card-header">
+                        <h2>Logged today</h2>
+                        <span class="section-hint">Tap an entry to fix or remove it</span>
                     </div>
+                    <div id="today-entries"></div>
                 </div>
             </section>
 
@@ -270,20 +174,38 @@
                     </div>
                 </div>
 
+                <div class="card summary-card">
+                    <div class="card-header">
+                        <div>
+                            <h2>Your week</h2>
+                            <p class="card-sub">The last 7 days in plain words.</p>
+                        </div>
+                    </div>
+                    <div id="summary-body"></div>
+                </div>
+
                 <div class="card">
                     <div class="card-header">
                         <div>
-                            <h2>What goes with…?</h2>
-                            <p class="card-sub">Which trackers look different around the days you log something, like a headache.</p>
+                            <h2>Ask a question</h2>
+                            <p class="card-sub">Pick something, and see what's different around it. For example: when a headache happens, what's different the day before?</p>
                         </div>
-                        <div class="filters">
-                            <select id="assoc-target" onchange="renderInsights()" aria-label="Tracker to focus on"></select>
-                            <select id="assoc-window" onchange="renderInsights()" aria-label="Which days to compare">
-                                <option value="0,0">Same day</option>
-                                <option value="1,1">Day before</option>
-                                <option value="0,1">Same day or day before</option>
-                            </select>
-                        </div>
+                    </div>
+                    <div class="question-builder">
+                        <span>When</span>
+                        <select id="assoc-target" onchange="renderInsights()" aria-label="What to ask about"></select>
+                        <select id="assoc-when" onchange="renderInsights()" aria-label="Happens, is high or is low"></select>
+                        <span class="qb-comma">,</span>
+                        <span>what's different</span>
+                        <select id="assoc-window" onchange="renderInsights()" aria-label="Which days to compare">
+                            <option value="0,0">that day</option>
+                            <option value="1,1">the day before</option>
+                            <option value="-1,-1">the day after</option>
+                            <option value="0,1">that day or the day before</option>
+                        </select>
+                        <span>about</span>
+                        <select id="assoc-about" onchange="renderInsights()" aria-label="About what"></select>
+                        <span>?</span>
                     </div>
                     <div id="assoc-chart"></div>
                 </div>
@@ -292,7 +214,7 @@
                     <div class="card-header">
                         <div>
                             <h2>Feelings</h2>
-                            <p class="card-sub">Which feelings come up most, how strong they are, and how manageable things felt.</p>
+                            <p class="card-sub">Which feelings come up most and how strong they are.</p>
                         </div>
                         <div class="filters">
                             <select id="feelings-tracker" onchange="renderInsights()" aria-label="Check-in" hidden></select>
@@ -396,7 +318,7 @@
                 <div class="card danger-zone">
                     <div>
                         <h2>Sample data</h2>
-                        <p class="card-sub">Add about 4 months of realistic made-up entries to try out the timeline and insights. They're marked in the sheet so you can remove them all later without touching your own entries.</p>
+                        <p class="card-sub">Add about 4 months of realistic made-up entries to try out the timeline and insights. They're marked so you can remove them all later without touching your own entries.</p>
                     </div>
                     <div class="item-actions">
                         <button class="btn btn-secondary" onclick="handleAddSampleData(this)">Add sample data</button>
@@ -404,16 +326,163 @@
                     </div>
                 </div>
 
+                <div class="card" id="shortcuts-card">
+                    <div class="card-header">
+                        <div>
+                            <h2>Shortcuts and widget</h2>
+                            <p class="card-sub">Log from your iPhone's home screen, lock screen or Siri without opening the app. Each phone or computer gets its own key, which you can take back here at any time.</p>
+                        </div>
+                        <button type="button" class="btn btn-small" onclick="createQuickKey(this)">+ New key</button>
+                    </div>
+                    <div id="quick-key-new" class="quick-key-new" hidden></div>
+                    <div class="item-list" id="quick-key-list"></div>
+                </div>
+
+                <div class="card danger-zone" id="import-card">
+                    <div>
+                        <h2>Copy from Google Sheets</h2>
+                        <p class="card-sub">Brings over everything from the Google Sheets version of the tracker: entries, trackers, categories and marks. Things already here are kept, and running it twice doesn't make copies.</p>
+                        <div id="import-fields" hidden>
+                            <div class="form-group">
+                                <label for="import-url">Old web app URL</label>
+                                <input id="import-url" type="url" placeholder="https://script.google.com/macros/s/.../exec">
+                            </div>
+                            <div class="form-group">
+                                <label for="import-secret">Old password</label>
+                                <input id="import-secret" type="password" autocomplete="off">
+                            </div>
+                        </div>
+                    </div>
+                    <button class="btn btn-secondary" onclick="importFromSheets(this)">Copy my data</button>
+                </div>
+
                 <div class="card danger-zone">
                     <div>
                         <h2>Connection</h2>
-                        <p class="card-sub">Disconnecting only forgets the sheet on this device. Your data stays in the sheet.</p>
+                        <p class="card-sub">Signing out only affects this device. Your data stays saved.</p>
                     </div>
-                    <button class="btn btn-danger-outline" onclick="logout()">Disconnect</button>
+                    <button class="btn btn-danger-outline" onclick="logout()">Sign out</button>
                 </div>
             </section>
         </div>
     </main>
+
+    <!-- The log sheet: opens when you tap a tracker. One-tap picks on top, details below. -->
+    <dialog id="log-dialog" class="log-dialog">
+        <form onsubmit="handleAddEntry(event)">
+            <div class="log-head">
+                <span class="tile-avatar" id="log-avatar"></span>
+                <div class="log-head-text">
+                    <h2 id="log-title"></h2>
+                    <p class="log-sub" id="log-sub"></p>
+                </div>
+                <button type="button" class="icon-btn" onclick="closeDialog('log-dialog')" aria-label="Close">×</button>
+            </div>
+            <div class="dialog-message"></div>
+            <select id="entry-name" hidden aria-hidden="true"></select>
+
+            <!-- Tally trackers: the day's total so far, and add/set modes -->
+            <div id="tally-panel" class="tally-panel" hidden>
+                <div class="tally-head">
+                    <div>
+                        <div class="tally-label" id="tally-day-label">Today so far</div>
+                        <div class="tally-total" id="tally-total"></div>
+                    </div>
+                </div>
+                <div class="segmented tally-mode" role="group" aria-label="How to log">
+                    <button type="button" class="seg-btn active" data-mode="add" onclick="setTallyMode('add')">Add to the day</button>
+                    <button type="button" class="seg-btn" data-mode="set" onclick="setTallyMode('set')">Set day's total</button>
+                </div>
+            </div>
+
+            <!-- One tap logs it -->
+            <div id="quick-picks" class="quick-picks" hidden></div>
+
+            <!-- Day episodes: what's going on now, with start and end buttons -->
+            <div id="days-fields" hidden>
+                <div class="episode-status" id="episode-status"></div>
+            </div>
+
+            <!-- Feelings check-ins: pick positive and negative feelings, and how strong each is -->
+            <div id="feelings-fields" class="feelings-fields" hidden>
+                <label class="feelings-label">How are you feeling? <span>Pick as many as fit</span></label>
+                <div id="feeling-groups"></div>
+                <div class="feeling-intensities" id="feeling-intensities"></div>
+            </div>
+
+            <!-- Time spans: the times it will be logged with -->
+            <div class="span-brief" id="span-brief" hidden>
+                <p class="span-summary" id="span-summary"></p>
+                <button type="button" class="btn-link" onclick="openEntryMore()">Change</button>
+            </div>
+
+            <div class="form-row" id="entry-values"></div>
+
+            <details class="entry-more" id="entry-more" ontoggle="renderTallyPanel()">
+                <summary id="entry-more-label">Different day or time, add a note</summary>
+                <div class="entry-more-body">
+                    <!-- Moments: a date and an optional time -->
+                    <div class="form-row" id="moment-fields">
+                        <div class="form-group">
+                            <label for="entry-date">Date</label>
+                            <input id="entry-date" type="date" onchange="renderTallyPanel()">
+                        </div>
+                        <div class="form-group" id="entry-time-group">
+                            <label for="entry-time">Time</label>
+                            <input id="entry-time" type="time">
+                        </div>
+                    </div>
+                    <!-- Time spans: any two of start, end and duration -->
+                    <div id="span-fields" hidden>
+                        <div class="form-group">
+                            <label for="span-mode">Enter as</label>
+                            <select id="span-mode" onchange="updateSpanFields()">
+                                <option value="start-end">Start and end</option>
+                                <option value="start-duration">Start and duration</option>
+                                <option value="end-duration">End and duration</option>
+                            </select>
+                        </div>
+                        <div class="form-group" id="span-start-group">
+                            <label for="span-start">Start</label>
+                            <input id="span-start" type="datetime-local" oninput="updateSpanSummary()">
+                        </div>
+                        <div class="form-group" id="span-end-group">
+                            <label for="span-end">End</label>
+                            <input id="span-end" type="datetime-local" oninput="updateSpanSummary()">
+                        </div>
+                        <div class="form-group" id="span-duration-group">
+                            <label for="span-hours">Duration</label>
+                            <div class="duration-inputs">
+                                <input id="span-hours" type="number" min="0" step="1" oninput="updateSpanSummary()" aria-label="Hours">
+                                <span>h</span>
+                                <input id="span-minutes" type="number" min="0" max="59" step="5" oninput="updateSpanSummary()" aria-label="Minutes">
+                                <span>m</span>
+                            </div>
+                        </div>
+                    </div>
+                    <!-- Day episodes: a past one, with its first and last day -->
+                    <div id="days-range" hidden>
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label for="episode-start">First day</label>
+                                <input id="episode-start" type="date">
+                            </div>
+                            <div class="form-group">
+                                <label for="episode-end">Last day</label>
+                                <input id="episode-end" type="date">
+                            </div>
+                        </div>
+                        <p class="hint episode-hint">Leave the last day empty if it's still going.</p>
+                    </div>
+                    <div class="form-group">
+                        <label for="entry-notes">Notes</label>
+                        <input id="entry-notes" type="text" placeholder="Optional">
+                    </div>
+                </div>
+            </details>
+            <button type="submit" class="btn btn-block" id="entry-submit">Add entry</button>
+        </form>
+    </dialog>
 
     <dialog id="tracker-dialog">
         <form onsubmit="handleSaveTracker(event)">
@@ -429,7 +498,7 @@
             </div>
             <div class="form-group">
                 <label for="tracker-timing">Timing</label>
-                <select id="tracker-timing" onchange="updateTrackerDialog()">
+                <select id="tracker-timing" onchange="toggleFeelingsTracker()">
                     <option value="moment">Moment (like a coffee)</option>
                     <option value="span">Time span, with a start and end (like sleep)</option>
                     <option value="days">Days, counted from start to end (like a period)</option>
@@ -463,7 +532,7 @@
                 <input id="tracker-feelings" type="checkbox" onchange="toggleFeelingsTracker()">
                 <span>
                     <strong>Feelings check-in</strong>
-                    <small>Pick any number of feelings each time, with how strong each one is (1-5), plus how manageable it felt. The values below become your list of feelings.</small>
+                    <small>Pick any number of feelings each time, with how strong each one is (1 mild to 5 strong). The list below is your feelings, each marked positive or negative.</small>
                 </span>
             </label>
             <label class="check-row" id="tracker-tally-row">
@@ -490,12 +559,21 @@
     <dialog id="entry-dialog">
         <div class="dialog-message"></div>
         <div id="entry-dialog-body"></div>
-        <div class="dialog-actions">
+        <div class="dialog-actions" id="entry-dialog-actions">
             <button type="button" class="btn btn-danger-outline" id="entry-dialog-delete">Delete</button>
             <span class="spacer"></span>
             <button type="button" class="btn" id="entry-dialog-end" hidden>End today</button>
+            <button type="button" class="btn btn-secondary" id="entry-dialog-edit">Edit</button>
             <button type="button" class="btn btn-secondary" onclick="closeDialog('entry-dialog')">Close</button>
         </div>
+        <!-- Shown instead of the details above while editing -->
+        <form id="entry-edit-form" onsubmit="handleSaveEntryEdit(event)" hidden>
+            <div id="entry-edit-body"></div>
+            <div class="dialog-actions">
+                <button type="button" class="btn btn-secondary" onclick="showEntryEdit(false)">Cancel</button>
+                <button type="submit" class="btn">Save changes</button>
+            </div>
+        </form>
     </dialog>
 
     <dialog id="mark-dialog">
@@ -558,6 +636,11 @@
         </form>
     </dialog>
 
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.js"></script>
+    <script src="js/config.js"></script>
+    <script src="js/backend.js"></script>
+    <script src="js/sample-data.js"></script>
+    <script src="js/db.js"></script>
     <script src="js/utils.js"></script>
     <script src="js/api.js"></script>
     <script src="js/insights.js"></script>

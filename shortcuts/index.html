@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>Tracker Shortcuts</title>
+    <meta name="color-scheme" content="light dark">
+    <link rel="icon" href="../icons/icon.svg" type="image/svg+xml">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap">
+    <link rel="stylesheet" href="../css/styles.css">
+    <style>
+        body { background: var(--bg); }
+        .guide { max-width: 680px; margin: 0 auto; padding: 28px 16px 60px; }
+        .guide h1 { font-size: 28px; margin-bottom: 6px; }
+        .guide .lead { color: var(--ink-2); margin-bottom: 22px; }
+        .guide .card { margin-bottom: 16px; }
+        .guide h2 { font-size: 17px; margin-bottom: 10px; display: flex; gap: 10px; align-items: center; }
+        .step-num { width: 26px; height: 26px; border-radius: 50%; display: inline-grid; place-items: center; background: var(--accent); color: white; font-size: 13px; flex-shrink: 0; }
+        .guide ol, .guide ul { padding-left: 20px; display: grid; gap: 6px; color: var(--ink-2); }
+        .guide p { color: var(--ink-2); margin-bottom: 10px; }
+        .guide code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; color: var(--ink); }
+        .commands { display: grid; grid-template-columns: auto 1fr; gap: 8px 14px; font-size: 14px; color: var(--ink-2); }
+        .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; }
+        .copied { color: var(--success); font-weight: 650; font-size: 14px; }
+    </style>
+</head>
+<body>
+    <main class="guide">
+        <p><a href="../">← Back to the tracker</a></p>
+        <h1>Log from your home screen</h1>
+        <p class="lead">A widget that shows what you've logged today and what's left, one-tap buttons like "Water +1", Siri and Action-button logging, and an evening reminder. It uses <strong>Scriptable</strong>, a free app that runs small scripts and widgets.</p>
+
+        <div class="card">
+            <h2><span class="step-num">1</span>Make a key</h2>
+            <p>In the tracker, open <strong>Manage → Shortcuts and widget → New key</strong> and copy the <strong>setup code</strong>. It's only shown once, so paste it somewhere safe if you won't use it right away.</p>
+        </div>
+
+        <div class="card">
+            <h2><span class="step-num">2</span>Add the script</h2>
+            <ol>
+                <li>Install <strong>Scriptable</strong> from the App Store (free).</li>
+                <li>Copy the script with this button.</li>
+                <li>In Scriptable, tap <strong>+</strong>, paste, then tap the title at the top and name it <strong>Tracker</strong>. Tap <strong>Done</strong>.</li>
+            </ol>
+            <div class="actions">
+                <button class="btn" id="copy-script">Copy script</button>
+                <a class="btn btn-secondary" href="Tracker.js" target="_blank" rel="noopener">View script</a>
+                <span class="copied" id="copied" hidden>✓ Copied</span>
+            </div>
+        </div>
+
+        <div class="card">
+            <h2><span class="step-num">3</span>Connect it</h2>
+            <p>Tap the <strong>Tracker</strong> script once to run it. It asks for the setup code from step 1: paste it in and tap <strong>Save</strong>. You then get a menu of your trackers. That's the script working.</p>
+            <p>To connect it with a new code later, run it with the command <code>settings</code>.</p>
+        </div>
+
+        <div class="card">
+            <h2><span class="step-num">4</span>Add widgets</h2>
+            <ol>
+                <li>Touch and hold the home screen, tap <strong>Edit → Add Widget</strong>, pick <strong>Scriptable</strong> and a size.</li>
+                <li>Tap the new widget (while things are jiggling) and set <strong>Script</strong> to <strong>Tracker</strong>.</li>
+                <li>Leave <strong>Parameter</strong> empty for a "Today" widget: what's left to log, your latest values and your cycle day. Tapping it starts a check-in.</li>
+                <li>Or type a command as the <strong>Parameter</strong>, like <code>Water Intake +1</code>, to make a button: it shows today's total and logs one more each time you tap it.</li>
+            </ol>
+            <p>Lock screen: customize the lock screen, tap the widget area and add <strong>Scriptable</strong> with the Tracker script. It shows how many things are left to log.</p>
+        </div>
+
+        <div class="card">
+            <h2><span class="step-num">5</span>Siri, Action button and Back Tap (optional)</h2>
+            <ol>
+                <li>Open the <strong>Shortcuts</strong> app, tap <strong>+</strong>, then <strong>Add Action</strong>, search for <strong>Run Script</strong> (Scriptable) and add it.</li>
+                <li>Tap <strong>Script</strong> and choose <strong>Tracker</strong>. Tap the arrow to show more and put a command in <strong>Parameter</strong>, like <code>Water Intake +1</code> or <code>check-in</code>.</li>
+                <li>Name the shortcut, e.g. "Log water". Now "Hey Siri, log water" works.</li>
+                <li>To put it on a button: <strong>Settings → Action Button → Shortcut</strong>, or <strong>Settings → Accessibility → Touch → Back Tap</strong> (double-tap the back of the phone).</li>
+            </ol>
+        </div>
+
+        <div class="card">
+            <h2>Commands</h2>
+            <div class="commands">
+                <code>(nothing)</code><span>A menu: check in, any tracker, today so far, undo</span>
+                <code>check-in</code><span>Goes through everything you usually log that's still missing today</span>
+                <code>Water Intake +1</code><span>Logs an amount straight away (any tracker name, then a number)</span>
+                <code>Mood</code><span>Asks for that tracker's value, with one-tap choices</span>
+                <code>Period start</code><span>Starts or ends a day tracker (<code>Period end</code>)</span>
+                <code>undo</code><span>Removes the last thing you logged, after asking</span>
+                <code>today</code><span>Says what you've logged today</span>
+            </div>
+        </div>
+
+        <div class="card">
+            <h2>Evening reminder</h2>
+            <p>At 9 PM you get a notification listing anything you usually log every day that's still missing. Tap it to check in. If everything's logged, it stays quiet. To change the time, edit <code>REMINDER_HOUR</code> at the top of the script (for example <code>20</code> for 8 PM, or <code>null</code> to turn it off).</p>
+        </div>
+    </main>
+    <script>
+        document.getElementById('copy-script').onclick = async () => {
+            const text = await (await fetch('Tracker.js', { cache: 'no-store' })).text();
+            try {
+                await navigator.clipboard.writeText(text);
+            } catch (err) {
+                const area = document.createElement('textarea');
+                area.value = text;
+                document.body.appendChild(area);
+                area.select();
+                document.execCommand('copy');
+                area.remove();
+            }
+            document.getElementById('copied').hidden = false;
+        };
+    </script>
+</body>
+</html>

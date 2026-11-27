@@ -6,7 +6,7 @@ let chartTips = [];
 // ---- Series: what can be analyzed, and on which days it's actually known ----
 //
 // A series is one thing measured per day: a tracker's value, a single feeling from a check-in,
-// the check-in's coping rating, or whether a day episode (like a period) was going on. Each
+// the overall positive or negative feeling, or whether a day episode (like a period) was going on. Each
 // series only has values on the days it was *observed*. Days you didn't log something are left
 // out of its analysis instead of being counted as zero, so forgetting to log doesn't read as
 // "it didn't happen".
@@ -21,7 +21,8 @@ let chartTips = [];
 //            days; 1 while it was going on, else 0.
 //   feeling  One feeling from a check-in. Observed: check-in days; its intensity, or 0 if not
 //            picked that day.
-//   coping   A check-in's "how manageable" rating. Observed: check-ins that included it.
+//   Check-ins also give "Positive feelings" and "Negative feelings": the total intensity of
+//   each kind on check-in days (amounts).
 
 let insightEntries = [];
 
@@ -63,17 +64,20 @@ function buildSeries(list) {
                 }));
                 series.push(makeSeries(t, { name: feeling, unit: '1-5' }, 'feeling', values, `Feeling: ${feeling}`, feeling, true));
             });
-            if (t.fields.some(f => f.name === COPING_FIELD)) {
-                const sums = new Map();
-                own.forEach(e => e.values.forEach(v => {
-                    if (v.field !== COPING_FIELD) return;
-                    const s = sums.get(e.date) || [];
-                    s.push(v.value);
-                    sums.set(e.date, s);
-                }));
-                const values = new Map([...sums].map(([d, vs]) => [d, mean(vs)]));
-                series.push(makeSeries(t, { name: COPING_FIELD, unit: '1-5' }, 'coping', values, 'Coping (how manageable)', 'Coping', true));
-            }
+            // Overall positive and negative feeling on each check-in day: the total intensity of
+            // each kind, averaged over that day's check-ins (0 if none of that kind).
+            ['positive', 'negative'].forEach(valence => {
+                const perDay = new Map();
+                own.forEach(e => {
+                    const total = e.values
+                        .filter(v => v.field !== COPING_FIELD && feelingValence(t, v.field) === valence)
+                        .reduce((sum, v) => sum + v.value, 0);
+                    perDay.set(e.date, (perDay.get(e.date) || []).concat(total));
+                });
+                const values = new Map([...perDay].map(([d, totals]) => [d, mean(totals)]));
+                const name = valence === 'positive' ? 'Positive feelings' : 'Negative feelings';
+                series.push(makeSeries(t, { name, unit: '' }, 'amount', values, `${name} (total intensity)`, name, true));
+            });
             return;
         }
 
@@ -274,11 +278,18 @@ function renderInsights() {
     const metrics = insightSeries.filter(m => m.kind !== 'episode');
     const byName = pattern => metrics.find(m => pattern.test(m.tracker.name));
 
-    // Things that happen or not (headaches, feelings, a period) can be the focus.
-    const targetOptions = insightSeries.filter(sr => sr.primary && hasPresence(sr))
-        .map(sr => ({ key: sr.key, label: sr.kind === 'feeling' ? `Feeling: ${sr.name}` : sr.mark ? `Marked: ${sr.name}` : sr.name }));
-    fillSelect(document.getElementById('assoc-target'), targetOptions,
-        targetOptions.find(o => /headache/i.test(o.label)) || targetOptions.find(o => o.label.startsWith('Feeling')) || targetOptions[0]);
+    // Anything can be asked about: things that happen or not (headaches, feelings, a period),
+    // and amounts (sleep, water), whose high or low days are compared.
+    const seriesLabel = sr => (sr.kind === 'feeling' ? `Feeling: ${sr.name}` : sr.mark ? `Marked: ${sr.name}` : sr.name);
+    const questionOptions = insightSeries.filter(sr => sr.primary).map(sr => ({ key: sr.key, label: seriesLabel(sr) }));
+    fillSelect(document.getElementById('assoc-target'), questionOptions,
+        questionOptions.find(o => /headache/i.test(o.label)) || questionOptions.find(o => o.label.startsWith('Feeling')) || questionOptions[0]);
+    const asked = insightSeries.find(sr => sr.key === document.getElementById('assoc-target').value);
+    fillSelect(document.getElementById('assoc-when'), asked && !hasPresence(asked)
+        ? [{ key: 'low', label: 'is low' }, { key: 'high', label: 'is high' }]
+        : [{ key: 'happens', label: asked && asked.kind === 'episode' ? 'is going on' : 'happens' }]);
+    fillSelect(document.getElementById('assoc-about'), [{ key: '', label: 'anything' }]
+        .concat(questionOptions.filter(o => !asked || o.key !== asked.key)));
     fillSelect(document.getElementById('dow-metric'), metrics, byName(/water/i));
     fillSelect(document.getElementById('scatter-x'), metrics, byName(/water/i) || metrics[0]);
     fillSelect(document.getElementById('scatter-y'), metrics, byName(/work/i) || metrics[1]);
@@ -286,6 +297,7 @@ function renderInsights() {
 
     const metricFor = id => metrics.find(m => m.key === document.getElementById(id).value);
 
+    renderSummary();
     renderAssociations();
     renderFeelings(list);
     renderCycle(list, metrics);
@@ -294,29 +306,151 @@ function renderInsights() {
     renderTrend(list, range, metricFor('trend-metric'));
 }
 
-// Compares everything else on days the focus happened vs days it didn't, using only days where
-// both are known.
-function renderAssociations() {
-    const container = document.getElementById('assoc-chart');
-    const target = insightSeries.find(sr => sr.key === document.getElementById('assoc-target').value);
-    const [minLag, maxLag] = document.getElementById('assoc-window').value.split(',').map(Number);
-    const windowText = { '0,0': 'on', '1,1': 'the day before', '0,1': 'on or the day before' }[`${minLag},${maxLag}`];
+// ---- Your week, in plain words ----
+//
+// The last 7 days next to the 4 weeks before: what changed, how often things happened, which
+// feelings came up, where you are in your cycle, and the strongest patterns found over the
+// last 3 months. Always uses all your data, whatever range is picked below.
 
-    if (!target) {
-        container.innerHTML = '<div class="empty-state">Log something that happens on some days (like a headache or a feelings check-in) to see what goes with it.</div>';
+const SUMMARY_WEEK = 7;
+const SUMMARY_BEFORE = 28;
+
+function renderSummary() {
+    const container = document.getElementById('summary-body');
+    const today = localDateString(new Date());
+    const weekStart = addDays(today, -(SUMMARY_WEEK - 1));
+    const beforeStart = addDays(weekStart, -SUMMARY_BEFORE);
+    const inWeek = d => d >= weekStart && d <= today;
+    const inBefore = d => d >= beforeStart && d < weekStart;
+    const recent = insightEntries.filter(e => e.date >= beforeStart && e.date <= today);
+    const series = buildSeries(recent);
+    const items = [];
+
+    const loggedDays = new Set(recent.filter(e => inWeek(e.date)).map(e => e.date)).size;
+    if (!loggedDays) {
+        container.innerHTML = `<p class="insight-summary">${icon('info')} Nothing logged in the last 7 days yet. Your summary appears here once you do.</p>`;
         return;
     }
-    const targetName = target.kind === 'feeling' ? target.name : target.name;
+
+    // Amounts (sleep, water, mood, overall feelings): this week's average vs before.
+    const changes = [];
+    series.filter(sr => sr.kind === 'amount' && (sr.primary || /feelings$/.test(sr.name))).forEach(sr => {
+        const week = [...sr.values].filter(([d]) => inWeek(d)).map(([, v]) => v);
+        const before = [...sr.values].filter(([d]) => inBefore(d)).map(([, v]) => v);
+        if (week.length < 3 || before.length < 5) return;
+        const mw = mean(week);
+        const mb = mean(before);
+        const p = valuesP(week, before);
+        const relative = mb ? Math.abs(mw - mb) / Math.abs(mb) : 0;
+        if (p < 0.1 || relative >= 0.2) changes.push({ sr, mw, mb, p, relative });
+    });
+    changes.sort((a, b) => a.p - b.p).slice(0, 3).forEach(({ sr, mw, mb, p }) => {
+        const unit = sr.field.unit;
+        const perDay = sr.tracker.tally ? ' a day' : '';
+        const up = mw > mb;
+        const good = sr.tracker.colors === 'higher-better' || sr.name === 'Positive feelings' ? up
+            : sr.tracker.colors === 'lower-better' || sr.name === 'Negative feelings' ? !up : null;
+        const tone = good === null ? (up ? 'up' : 'down') : good ? 'up-good' : 'down';
+        const text = `<strong>${escapeHtml(sr.name)}</strong> averaged ${escapeHtml(formatValue(mw, unit))}${perDay} this week, ${up ? 'up' : 'down'} from ${escapeHtml(formatValue(mb, unit))} in the 4 weeks before.`;
+        items.push(findingItem(tone, text, p >= POSSIBLE_P));
+    });
+
+    // Things that happen on some days (headaches): how many days this week vs usual.
+    series.filter(sr => sr.kind === 'event' && sr.primary).forEach(sr => {
+        const weekKnown = [...sr.values].filter(([d]) => inWeek(d));
+        const beforeKnown = [...sr.values].filter(([d]) => inBefore(d));
+        if (weekKnown.length < 3 || beforeKnown.length < 7) return;
+        const count = weekKnown.filter(([, v]) => v > 0).length;
+        const usual = (beforeKnown.filter(([, v]) => v > 0).length / beforeKnown.length) * weekKnown.length;
+        if (!count && usual < 1) return;
+        if (Math.abs(count - usual) < 1) return;
+        const text = `<strong>${escapeHtml(sr.name)}</strong> on ${plural(count, 'day')} this week, ${count > usual ? 'more' : 'fewer'} than usual (about ${formatNumber(Math.round(usual * 10) / 10)}).`;
+        items.push(findingItem(count > usual ? 'up' : 'down', text, false));
+    });
+
+    // Feelings: what came up most.
+    const feelings = series.filter(sr => sr.kind === 'feeling');
+    if (feelings.length) {
+        const counts = feelings.map(sr => ({ sr, n: [...sr.values].filter(([d, v]) => inWeek(d) && v > 0).length }))
+            .filter(x => x.n > 0).sort((a, b) => b.n - a.n).slice(0, 3);
+        if (counts.length) {
+            const named = counts.map(x => `<strong>${escapeHtml(x.sr.name)}</strong> (${plural(x.n, 'day')})`);
+            items.push(findingItem('neutral', `Feelings that came up most: ${named.join(', ')}.`, false));
+        }
+    }
+
+    // Where you are in your cycle.
+    const cycle = mainCycleTracker();
+    if (cycle) {
+        const day = cycleCalendar(cycle.name).dayOf(today);
+        const summaryText = episodeSummary(cycle.name);
+        if (day) items.push(findingItem('neutral', `Today is <strong>${escapeHtml(cycle.name)} cycle day ${day}</strong>.${summaryText ? ` ${escapeHtml(summaryText)}.` : ''}`, false));
+    }
+
+    // The strongest clear patterns over the last 3 months, for things that happen on some days.
+    const threeMonths = insightEntries.filter(e => e.date >= addDays(today, -89));
+    const longSeries = buildSeries(threeMonths);
+    const patterns = [];
+    longSeries.filter(sr => sr.primary && (sr.kind === 'event' || (sr.kind === 'feeling' && feelingValence(sr.tracker, sr.name) === 'negative'))).forEach(target => {
+        const days = [...target.values].filter(([, v]) => v > 0).length;
+        if (days < 5) return;
+        [['0,0', 0, 0], ['1,1', 1, 1]].forEach(([key, minLag, maxLag]) => {
+            const { rows } = compareAround(target, minLag, maxLag, longSeries);
+            rows.filter(r => r.tier === 2 && !r.sr.mark).slice(0, 1).forEach(r => patterns.push({ r, target, windowText: WINDOW_TEXT[key] }));
+        });
+    });
+    patterns.sort((a, b) => a.r.bestP - b.r.bestP).slice(0, 2).forEach(({ r, target, windowText }) => {
+        items.push(findingItem('sparkles', `Worth knowing: ${findingSentence(r, focusWords(target), windowText)}`, false));
+    });
+
+    container.innerHTML = `
+        <p class="summary-lead">You logged on <strong>${loggedDays} of the last 7 days</strong>.</p>
+        ${items.length ? `<ul class="insight-findings">${items.join('')}</ul>` : `<p class="insight-summary">${icon('info')} A steady week: nothing is very different from the 4 weeks before.</p>`}
+        <p class="insight-note">This week is compared with the 4 weeks before it, using only days you logged each thing. Patterns are from the last 3 months and only shown when they hold up after correcting for comparing many things at once.</p>
+    `;
+}
+
+// ---- Questions: "When X happens (or is high, or low), what's different?" ----
+
+const WINDOW_TEXT = { '0,0': 'on', '1,1': 'the day before', '-1,-1': 'the day after', '0,1': 'on or the day before' };
+
+// The thing a question is about, as a series that's 1 on its days and 0 on the others. Things
+// that happen or not (headaches, feelings) are used as they are; amounts (sleep, water) are
+// split into their highest or lowest third of days.
+function questionTarget(base, when) {
+    if (!base) return null;
+    if (hasPresence(base) || (when !== 'high' && when !== 'low')) return base;
+    const sorted = [...base.values.values()].sort((a, b) => a - b);
+    if (sorted.length < 6) return { ...base, tooFew: true };
+    const cut = sorted[Math.floor((when === 'high' ? 2 / 3 : 1 / 3) * (sorted.length - 1))];
+    const values = new Map([...base.values].map(([d, v]) => [d, (when === 'high' ? v >= cut : v <= cut) ? 1 : 0]));
+    const amount = formatValue(cut, base.field.unit);
+    return {
+        ...base,
+        kind: 'event',
+        values,
+        base,
+        when,
+        cut,
+        focusLabel: `days with ${base.name} ${when === 'high' ? `of ${amount} or more` : `of ${amount} or less`}`
+    };
+}
+
+// How a question's focus is named in sentences.
+function focusWords(target) {
+    const name = escapeHtml(target.name);
+    if (target.focusLabel) return { focusDays: escapeHtml(target.focusLabel), otherLabel: 'other days', dayWord: 'day', name };
+    if (target.kind === 'feeling') return { focusDays: `check-ins with ${name}`, otherLabel: 'other check-ins', dayWord: 'check-in', name };
+    return { focusDays: `${name} days`, otherLabel: 'other days', dayWord: 'day', name };
+}
+
+// Compares every other series on the focus days vs the other days, looking `minLag`..`maxLag`
+// days back from each (negative = days after), using only days where both are known. Each row
+// gets a tier: 2 = clear (holds up after correcting for comparing many things), 1 = possible
+// (p < 0.05), 0 = nothing to see.
+function compareAround(target, minLag, maxLag, series = insightSeries) {
     const targetDays = [...target.values].filter(([, v]) => v > 0).map(([d]) => d);
     const otherDays = [...target.values].filter(([, v]) => v === 0).map(([d]) => d);
-    const dayWord = target.kind === 'feeling' ? 'check-in' : 'day';
-    if (!targetDays.length || !otherDays.length) {
-        container.innerHTML = `<div class="empty-state">${target.kind === 'feeling'
-            ? `Do a few more check-ins, some with ${escapeHtml(targetName)} and some without, to see what goes with it.`
-            : `Log ${escapeHtml(targetName)} on a few days (and other trackers on days without it) to see what goes with it.`}</div>`;
-        return;
-    }
-
     const windowDays = day => {
         const days = [];
         for (let lag = minLag; lag <= maxLag; lag++) days.push(addDays(day, -lag));
@@ -329,9 +463,9 @@ function renderAssociations() {
         const amounts = known.map(d => amountOn(sr, d)).filter(v => v !== null);
         return { present: known.some(d => sr.values.get(d) > 0), amount: amounts.length ? mean(amounts) : null };
     };
-
-    const rows = insightSeries
-        .filter(sr => sr.primary && sr.key !== target.key)
+    const baseKey = target.base ? target.base.key : target.key;
+    const rows = series
+        .filter(sr => sr.primary && sr.key !== target.key && sr.key !== baseKey && !sameCheckIn(sr, target.base || target))
         .map(sr => {
             const aT = targetDays.map(d => around(sr, d)).filter(Boolean);
             const aO = otherDays.map(d => around(sr, d)).filter(Boolean);
@@ -350,15 +484,9 @@ function renderAssociations() {
                 : null;
             const valueP = avg && valuesT.length >= 3 && valuesO.length >= 3 ? valuesP(valuesT, valuesO) : null;
             return {
-                presenceP,
-                valueP,
-                sr,
-                nT: aT.length,
-                nO: aO.length,
-                t,
-                o,
-                pT: t / aT.length,
-                pO: o / aO.length,
+                presenceP, valueP, sr,
+                nT: aT.length, nO: aO.length, t, o,
+                pT: t / aT.length, pO: o / aO.length,
                 presence: presence ? t / aT.length - o / aO.length : 0,
                 presenceScore: presence ? proportionZ(t, aT.length, o, aO.length) : 0,
                 avg,
@@ -367,13 +495,6 @@ function renderAssociations() {
         })
         .filter(Boolean);
 
-    if (!rows.length) {
-        container.innerHTML = '<div class="empty-state">Log some other trackers too, on days with and without it, so there is something to compare.</div>';
-        return;
-    }
-
-    // Most convincing pattern first, whichever direction. Only comparisons that survive the
-    // correction for comparing many things at once are reported as findings.
     const isClear = discoveries(rows.flatMap(r => [r.presenceP, r.valueP]));
     const tier = p => (isClear(p) ? 2 : p !== null && p < POSSIBLE_P ? 1 : 0);
     rows.forEach(r => {
@@ -382,54 +503,107 @@ function renderAssociations() {
         r.presenceFound = r.presenceTier === 2;
         r.valueFound = r.valueTier === 2;
         // Which comparison to report for this row: the higher tier, then the smaller p.
-        r.byPresence = r.presenceTier > r.valueTier || (r.presenceTier === r.valueTier && (r.presenceP ?? 1) <= (r.valueP ?? 1));
+        r.byPresence = r.avg === null || r.presenceTier > r.valueTier || (r.presenceTier === r.valueTier && (r.presenceP ?? 1) <= (r.valueP ?? 1));
+        if (!hasPresence(r.sr)) r.byPresence = false;
         r.tier = Math.max(r.presenceTier, r.valueTier);
         r.bestP = Math.min(r.presenceP ?? 1, r.valueP ?? 1);
     });
     rows.sort((a, b) => b.tier - a.tier || a.bestP - b.bestP);
+    return { rows, targetDays, otherDays };
+}
 
+// A check-in's overall positive/negative feeling is made of its single feelings, so comparing
+// one with the other only says what's already known.
+function sameCheckIn(a, b) {
+    if (a.tracker !== b.tracker || !a.tracker.feelings) return false;
+    const overall = sr => sr.name === 'Positive feelings' || sr.name === 'Negative feelings';
+    return overall(a) !== overall(b) || (overall(a) && overall(b));
+}
+
+// One comparison as a plain sentence.
+function findingSentence(r, words, windowText) {
+    const { focusDays, otherLabel } = words;
+    const name = `<strong>${escapeHtml(r.sr.name)}</strong>`;
     const fmt = (v, unit) => escapeHtml(formatValue(v, unit));
-    const avgText = r => (r.avg ? `avg ${formatNumber(r.avg.t)} vs ${formatNumber(r.avg.o)} ${r.avg.unit}` : '');
-    const targetHtml = escapeHtml(targetName);
-    const focusDays = target.kind === 'feeling' ? `check-ins with ${targetHtml}` : `${targetHtml} days`;
-    const otherLabel = target.kind === 'feeling' ? 'other check-ins' : 'other days';
-    const findings = rows.filter(r => r.tier > 0).slice(0, 4).map(r => {
-        const name = `<strong>${escapeHtml(r.sr.name)}</strong>`;
-        const byPresence = r.byPresence;
-        const up = byPresence ? r.presence > 0 : r.valueScore > 0;
-        let text;
-        if (byPresence) {
-            const when = windowText === 'on' ? 'on' : windowText;
-            text = r.sr.mark
-                ? `${pct(r.pT)} of ${focusDays} ${windowText === 'on' ? 'fell during' : `came ${windowText.replace('the day before', 'the day after')}`} your ${name} marks, vs ${pct(r.pO)} of ${otherLabel}.`
-                : r.sr.kind === 'episode'
-                ? `${name} was going on ${windowText === 'on' ? 'during' : windowText} ${pct(r.pT)} of ${focusDays}, vs ${pct(r.pO)} of ${otherLabel}.`
-                : r.sr.kind === 'feeling'
-                    ? `You felt ${name} ${when} ${pct(r.pT)} of ${focusDays}, vs ${pct(r.pO)} of ${otherLabel}.`
-                    : `${name} happened ${when} ${pct(r.pT)} of ${focusDays}, vs ${pct(r.pO)} of ${otherLabel}.`;
-        } else {
-            const numbers = `${fmt(r.avg.t, r.avg.unit)} vs ${fmt(r.avg.o, r.avg.unit)} on average`;
-            text = r.sr.kind === 'feeling'
-                ? `When you felt ${name} ${windowText} ${focusDays}, it was ${up ? 'more' : 'less'} intense: ${numbers}.`
-                : r.sr.kind === 'event'
-                    ? `When ${name} happened ${windowText} ${focusDays}, it was ${up ? 'higher' : 'lower'}: ${numbers}.`
-                    : `${name} was ${up ? 'higher' : 'lower'} ${windowText} ${focusDays}: ${numbers}.`;
+    const up = r.byPresence ? r.presence > 0 : r.valueScore > 0;
+    if (r.byPresence) {
+        const flipped = windowText.replace('before', '\u0000').replace('after', 'before').replace('\u0000', 'after');
+        if (r.sr.mark) {
+            return `${pct(r.pT)} of ${focusDays} ${windowText === 'on' ? 'fell during' : `came ${flipped}`} your ${name} marks, vs ${pct(r.pO)} of ${otherLabel}.`;
         }
-        return findingItem(up ? 'up' : 'down', text, r.tier === 1);
-    });
-    const anyPossible = rows.some(r => r.tier === 1) && findings.length;
-    const summary = findings.length
-        ? `<ul class="insight-findings">${findings.join('')}</ul>`
-        : `<p class="insight-summary">${icon('info')} Nothing stands out yet. Nothing looks very different ${windowText} ${focusDays}.</p>`;
-    const fewDays = targetDays.length < 5 ? ` With only ${plural(targetDays.length, dayWord)} so far, treat these as early hints.` : '';
+        if (r.sr.kind === 'episode') return `${name} was going on ${windowText === 'on' ? 'during' : windowText} ${pct(r.pT)} of ${focusDays}, vs ${pct(r.pO)} of ${otherLabel}.`;
+        if (r.sr.kind === 'feeling') return `You felt ${name} ${windowText} ${pct(r.pT)} of ${focusDays}, vs ${pct(r.pO)} of ${otherLabel}.`;
+        return `${name} happened ${windowText} ${pct(r.pT)} of ${focusDays}, vs ${pct(r.pO)} of ${otherLabel}.`;
+    }
+    if (!r.avg) return `${name}: not enough days to compare yet.`;
+    const numbers = `${fmt(r.avg.t, r.avg.unit)} vs ${fmt(r.avg.o, r.avg.unit)} on average`;
+    if (r.sr.kind === 'feeling') return `When you felt ${name} ${windowText} ${focusDays}, it was ${up ? 'more' : 'less'} intense: ${numbers}.`;
+    if (r.sr.kind === 'event') return `When ${name} happened ${windowText} ${focusDays}, it was ${up ? 'higher' : 'lower'}: ${numbers}.`;
+    return `${name} was ${up ? 'higher' : 'lower'} ${windowText} ${focusDays}: ${numbers}.`;
+}
+
+// The question card: "When [X] [happens / is high / is low], what's different [when], about
+// [everything / one thing]?"
+function renderAssociations() {
+    const container = document.getElementById('assoc-chart');
+    const base = insightSeries.find(sr => sr.key === document.getElementById('assoc-target').value);
+    const target = questionTarget(base, document.getElementById('assoc-when').value);
+    const windowKey = document.getElementById('assoc-window').value;
+    const [minLag, maxLag] = windowKey.split(',').map(Number);
+    const windowText = WINDOW_TEXT[windowKey];
+    const aboutKey = document.getElementById('assoc-about').value;
+
+    if (!target) {
+        container.innerHTML = '<div class="empty-state">Log a few things to start asking questions about them.</div>';
+        return;
+    }
+    if (target.tooFew) {
+        container.innerHTML = `<div class="empty-state">Log ${escapeHtml(base.name)} on a few more days to compare its high and low days.</div>`;
+        return;
+    }
+    const words = focusWords(target);
+    const { rows: allRows, targetDays, otherDays } = compareAround(target, minLag, maxLag);
+    if (!targetDays.length || !otherDays.length) {
+        container.innerHTML = `<div class="empty-state">${target.kind === 'feeling'
+            ? `Do a few more check-ins, some with ${words.name} and some without, to see what goes with it.`
+            : `Log ${words.name} on a few more days (and other trackers on days without it) to compare.`}</div>`;
+        return;
+    }
+    const rows = aboutKey ? allRows.filter(r => r.sr.key === aboutKey) : allRows;
+    if (!rows.length) {
+        container.innerHTML = `<div class="empty-state">${aboutKey
+            ? 'There aren\'t enough days where both were logged to compare them yet.'
+            : 'Log some other trackers too, on days with and without it, so there is something to compare.'}</div>`;
+        return;
+    }
+
+    let summary;
+    if (aboutKey) {
+        // A question about one thing always gets an answer, even if it's "no real difference".
+        const r = rows[0];
+        summary = `<ul class="insight-findings">${r.tier
+            ? findingItem((r.byPresence ? r.presence > 0 : r.valueScore > 0) ? 'up' : 'down', findingSentence(r, words, windowText), r.tier === 1)
+            : findingItem('neutral', `No real difference. ${findingSentence(r, words, windowText)} That's well within the usual day-to-day ups and downs.`, false)}</ul>`;
+    } else {
+        const findings = rows.filter(r => r.tier > 0).slice(0, 4)
+            .map(r => findingItem((r.byPresence ? r.presence > 0 : r.valueScore > 0) ? 'up' : 'down', findingSentence(r, words, windowText), r.tier === 1));
+        summary = findings.length
+            ? `<ul class="insight-findings">${findings.join('')}</ul>`
+            : `<p class="insight-summary">${icon('info')} Nothing stands out yet. Nothing looks very different ${windowText} ${words.focusDays}.</p>`;
+    }
+    const anyPossible = rows.some(r => r.tier === 1);
+    const fewDays = targetDays.length < 5 ? ` With only ${plural(targetDays.length, words.dayWord)} so far, treat these as early hints.` : '';
+    const otherLabel = words.otherLabel;
+    const avgText = r => (r.avg ? `avg ${formatNumber(r.avg.t)} vs ${formatNumber(r.avg.o)} ${r.avg.unit}` : '');
+    const short = target.focusLabel ? 'Those days' : target.kind === 'feeling' ? `With ${words.name}` : `${words.name} days`;
 
     container.innerHTML = `
         ${summary}
-        <p class="insight-note">Patterns, not proof of cause. Based on ${plural(targetDays.length, target.kind === 'feeling' ? `check-in with ${targetName}` : `${targetName} day`, target.kind === 'feeling' ? `check-ins with ${targetName}` : `${targetName} days`)} and ${plural(otherDays.length, dayWord)} without.
+        <p class="insight-note">Patterns, not proof of cause. Based on ${target.focusLabel ? `${targetDays.length} ${words.focusDays}` : `${plural(targetDays.length, words.dayWord)} of ${words.focusDays}`} and ${plural(otherDays.length, words.dayWord)} without.
             Each comparison only uses days where that thing was logged, so days you forgot don't count as zero.${fewDays}
             ${anyPossible ? ' "Possible" ones could still be chance: see whether they hold up as you log more.' : ''}</p>
         <div class="legend">
-            <span class="legend-key"><span class="key-dot" style="background: var(--viz-primary)"></span>${target.kind === 'feeling' ? `With ${targetHtml}` : `${targetHtml} days`}</span>
+            <span class="legend-key"><span class="key-dot" style="background: var(--viz-primary)"></span>${short}</span>
             <span class="legend-key"><span class="key-dot" style="background: var(--viz-muted)"></span>${target.kind === 'feeling' ? 'Without' : 'Other days'}</span>
             <span class="legend-note">Dots: how often each happened. Amount: change in its average.</span>
         </div>
@@ -448,10 +622,10 @@ function renderAssociations() {
                 title: `${r.sr.name} ${windowText}…`,
                 rows: [
                     ...(presence ? [
-                        { color: 'var(--viz-primary)', value: pct(r.pT), label: `of ${targetName} ${dayWord}s (${r.t} of ${r.nT})` },
+                        { color: 'var(--viz-primary)', value: pct(r.pT), label: `of ${target.focusLabel || target.name} (${r.t} of ${r.nT})` },
                         { color: 'var(--viz-muted)', value: pct(r.pO), label: `of ${otherLabel} (${r.o} of ${r.nO})` }
                     ] : []),
-                    ...(r.avg ? [{ value: avgText(r), label: presence ? 'when it happened' : `${targetName} vs other` }] : [])
+                    ...(r.avg ? [{ value: avgText(r), label: presence ? 'when it happened' : 'those days vs other days' }] : [])
                 ]
             });
             return `
@@ -469,23 +643,23 @@ function renderAssociations() {
             `;
         }).join('')}
         ${tableView(
-            [{ label: 'Tracker' }, { label: `With ${targetName}`, num: true }, { label: 'Without', num: true }, { label: 'Average', num: true }],
+            [{ label: 'Tracker' }, { label: short, num: true }, { label: 'Other days', num: true }, { label: 'Average', num: true }],
             rows.map(r => [r.sr.name, hasPresence(r.sr) ? `${pct(r.pT)} (${r.t}/${r.nT})` : '—', hasPresence(r.sr) ? `${pct(r.pO)} (${r.o}/${r.nO})` : '—', avgText(r)])
         )}
     `;
 }
 
 function findingItem(tone, text, possible) {
-    const iconName = tone === 'up' || tone === 'up-good' ? 'up' : tone === 'down' ? 'down' : 'sparkles';
+    const iconName = tone === 'up' || tone === 'up-good' ? 'up' : tone === 'down' ? 'down' : tone === 'neutral' ? 'info' : 'sparkles';
     return `<li class="finding ${tone}${possible ? ' possible' : ''}"><span class="finding-icon">${icon(iconName)}</span>
         <span>${possible ? '<span class="possible-tag">Possible</span> ' : ''}${text}</span></li>`;
 }
 
 // ---- Feelings ----
 
-// Per feeling: how often it comes up in check-ins, how strong it usually is, and how
-// manageable things felt when it was there. Counts are per check-in, so days without a
-// check-in simply don't count.
+// Per feeling: how often it comes up in check-ins and how strong it usually is, with positive
+// and negative feelings shown apart; plus how often check-ins lean positive or negative, and
+// whether that has shifted lately. Counts are per check-in, so days without one don't count.
 function renderFeelings(list) {
     const checkInTrackers = trackers.filter(t => t.feelings);
     document.getElementById('feelings-card').hidden = !checkInTrackers.length;
@@ -502,101 +676,96 @@ function renderFeelings(list) {
         return;
     }
 
-    const copingOf = e => {
-        const v = e.values.find(x => x.field === COPING_FIELD);
-        return v ? v.value : null;
-    };
-    const withCoping = checkIns.filter(e => copingOf(e) !== null);
+    const feelingsOf = e => e.values.filter(v => v.field !== COPING_FIELD);
+    const negative = name => isNegativeFeeling(tracker, name);
     const rows = feelingNames(tracker).map(name => {
         const having = checkIns.filter(e => e.values.some(v => v.field === name));
-        const intensity = mean(having.map(e => e.values.find(v => v.field === name).value));
-        const copingWith = having.map(copingOf).filter(v => v !== null);
-        const copingWithout = withCoping.filter(e => !having.includes(e)).map(copingOf);
         return {
             name,
-            unpleasant: isUnpleasant(name),
+            negative: negative(name),
             count: having.length,
             share: having.length / checkIns.length,
-            intensity,
-            coping: copingWith.length ? mean(copingWith) : null,
-            copingOthers: copingWithout.length ? mean(copingWithout) : null,
-            copingScore: welchT(copingWith, copingWithout)
+            intensity: mean(having.map(e => e.values.find(v => v.field === name).value))
         };
     }).filter(r => r.count).sort((a, b) => b.share - a.share);
 
-    // Findings: the most common feelings, the feeling that goes with the lowest coping, and
-    // whether coping has changed lately.
-    const findings = [];
-    const top = rows.slice(0, 2);
-    if (top.length) {
-        findings.push({
-            tone: 'neutral',
-            text: `You felt <strong>${escapeHtml(top[0].name)}</strong> most often (${pct(top[0].share)} of check-ins)${top[1] ? `, then <strong>${escapeHtml(top[1].name)}</strong> (${pct(top[1].share)})` : ''}.`
-        });
-    }
-    // Many feelings are compared at once, so a feeling needs a few check-ins and has to survive
-    // the correction for multiple comparisons before it's called out.
-    rows.forEach(r => {
-        const withIt = checkIns.filter(e => e.values.some(v => v.field === r.name)).map(copingOf).filter(v => v !== null);
-        const without = withCoping.filter(e => !e.values.some(v => v.field === r.name)).map(copingOf);
-        r.copingP = r.count >= 5 && withIt.length >= 3 && without.length >= 3 ? valuesP(withIt, without) : null;
-    });
-    const copingClear = discoveries(rows.map(r => r.copingP));
-    rows.forEach(r => { r.copingTier = copingClear(r.copingP) ? 2 : r.copingP !== null && r.copingP < POSSIBLE_P ? 1 : 0; });
-    const clearCoping = r => r.copingTier === 2;
-    const byTier = (a, b) => b.copingTier - a.copingTier || a.copingP - b.copingP;
-    const hardest = rows.filter(r => r.copingTier && r.copingScore < 0).sort(byTier)[0];
-    if (hardest) {
-        findings.push({ tone: 'down', possible: hardest.copingTier === 1, text: `Things felt least manageable with <strong>${escapeHtml(hardest.name)}</strong>: coping ${formatNumber(hardest.coping)} vs ${formatNumber(hardest.copingOthers)} / 5 otherwise.` });
-    }
-    const helps = rows.filter(r => r.copingTier && r.copingScore > 0).sort(byTier)[0];
-    if (helps) {
-        findings.push({ tone: 'up-good', possible: helps.copingTier === 1, text: `Coping was highest with <strong>${escapeHtml(helps.name)}</strong>: ${formatNumber(helps.coping)} vs ${formatNumber(helps.copingOthers)} / 5 otherwise.` });
-    }
-    const today = localDateString(new Date());
-    const recent = withCoping.filter(e => e.date > addDays(today, -28)).map(copingOf);
-    const before = withCoping.filter(e => e.date <= addDays(today, -28) && e.date > addDays(today, -56)).map(copingOf);
-    const trendScore = welchT(recent, before);
-    if (recent.length >= 5 && before.length >= 5 && normalP(tToZ(trendScore, Math.min(recent.length, before.length) - 1)) < 0.05) {
-        const better = trendScore > 0;
-        findings.push({
-            tone: better ? 'up-good' : 'down',
-            text: `Coping has been ${better ? 'better' : 'harder'} in the last 4 weeks: ${formatNumber(mean(recent))} vs ${formatNumber(mean(before))} / 5 the 4 weeks before.`
-        });
-    }
+    // Each check-in's lean: positive minus negative intensity.
+    const total = (e, valence) => feelingsOf(e)
+        .filter(v => negative(v.field) === (valence === 'negative'))
+        .reduce((sum, v) => sum + v.value, 0);
+    const lean = e => total(e, 'positive') - total(e, 'negative');
+    const leanedPositive = checkIns.filter(e => lean(e) > 0).length / checkIns.length;
+    const leanedNegative = checkIns.filter(e => lean(e) < 0).length / checkIns.length;
+    const balanced = 1 - leanedPositive - leanedNegative;
 
-    const copingAvg = withCoping.length ? mean(withCoping.map(copingOf)) : null;
-    const note = `${plural(checkIns.length, 'check-in')} in this time range${copingAvg !== null ? `, coping averaged ${formatNumber(copingAvg)} / 5` : ''}. Days without a check-in are left out. Patterns, not proof of cause.`;
-    container.innerHTML = `
-        <ul class="insight-findings">${findings.map(f => findingItem(f.tone, f.text, f.possible)).join('')}</ul>
-        <p class="insight-note">${note}</p>
-        <div class="legend">
-            <span class="legend-key"><span class="key-swatch" style="background: var(--feel-pleasant)"></span>Pleasant</span>
-            <span class="legend-key"><span class="key-swatch" style="background: var(--feel-unpleasant)"></span>Unpleasant</span>
-            <span class="legend-note">Bars: share of check-ins. Strength and coping: averages when felt (out of 5).</span>
-        </div>
-        <div class="fe-row fe-head"><span></span><span></span><span>Strength</span><span>Coping</span></div>
-        ${rows.map(r => {
+    const findings = [{
+        tone: 'neutral',
+        text: `Your check-ins leaned <strong>positive</strong> ${pct(leanedPositive)} of the time and <strong>negative</strong> ${pct(leanedNegative)}` +
+            `${balanced > 0.005 ? `, with ${pct(balanced)} evenly balanced` : ''}.`
+    }];
+    const topPositive = rows.find(r => !r.negative);
+    const topNegative = rows.find(r => r.negative);
+    if (topPositive || topNegative) {
+        const parts = [];
+        if (topPositive) parts.push(`<strong>${escapeHtml(topPositive.name)}</strong> (${pct(topPositive.share)} of check-ins) on the positive side`);
+        if (topNegative) parts.push(`<strong>${escapeHtml(topNegative.name)}</strong> (${pct(topNegative.share)}) on the negative side`);
+        findings.push({ tone: 'neutral', text: `Most common: ${parts.join(' and ')}.` });
+    }
+    const strongest = rows.filter(r => r.count >= 3).sort((a, b) => b.intensity - a.intensity)[0];
+    if (strongest) {
+        findings.push({
+            tone: strongest.negative ? 'down' : 'up-good',
+            text: `Strongest when you feel it: <strong>${escapeHtml(strongest.name)}</strong>, ${formatNumber(strongest.intensity)} / 5 on average.`
+        });
+    }
+    // Has either side shifted in the last four weeks compared with the four before?
+    const today = localDateString(new Date());
+    const recent = checkIns.filter(e => e.date > addDays(today, -28));
+    const before = checkIns.filter(e => e.date <= addDays(today, -28) && e.date > addDays(today, -56));
+    ['negative', 'positive'].forEach(valence => {
+        const a = recent.map(e => total(e, valence));
+        const b = before.map(e => total(e, valence));
+        if (a.length < 5 || b.length < 5 || valuesP(a, b) >= 0.05) return;
+        const higher = mean(a) > mean(b);
+        const good = valence === 'negative' ? !higher : higher;
+        findings.push({
+            tone: good ? 'up-good' : 'down',
+            text: `${capitalize(valence)} feelings have been <strong>${higher ? 'stronger' : 'milder'}</strong> in the last 4 weeks: ` +
+                `${formatNumber(mean(a))} vs ${formatNumber(mean(b))} total intensity per check-in in the 4 weeks before.`
+        });
+    });
+
+    const section = (title, list, tone) => list.length ? `
+        <div class="fe-section ${tone}">${title}</div>
+        ${list.map(r => {
             const tip = tipAttrs({
-                title: r.name,
+                title: `${r.name} (${r.negative ? 'negative' : 'positive'})`,
                 rows: [
-                    { color: r.unpleasant ? 'var(--feel-unpleasant)' : 'var(--feel-pleasant)', value: pct(r.share), label: `of check-ins (${r.count} of ${checkIns.length})` },
-                    { value: `${formatNumber(r.intensity)} / 5`, label: 'average strength' },
-                    ...(r.coping !== null ? [{ value: `${formatNumber(r.coping)} / 5`, label: `coping (vs ${r.copingOthers !== null ? formatNumber(r.copingOthers) : '—'} otherwise)` }] : [])
+                    { color: r.negative ? 'var(--feel-unpleasant)' : 'var(--feel-pleasant)', value: pct(r.share), label: `of check-ins (${r.count} of ${checkIns.length})` },
+                    { value: `${formatNumber(r.intensity)} / 5`, label: 'average intensity when felt' }
                 ]
             });
             return `
                 <div class="fe-row" ${tip}>
                     <span class="fe-name">${escapeHtml(r.name)}</span>
-                    <span class="fe-track"><span class="fe-bar${r.unpleasant ? ' unpleasant' : ''}" style="width: ${Math.max(2, r.share * 100)}%"></span><span class="fe-pct">${pct(r.share)}</span></span>
+                    <span class="fe-track"><span class="fe-bar${r.negative ? ' unpleasant' : ''}" style="width: ${Math.max(2, r.share * 100)}%"></span><span class="fe-pct">${pct(r.share)}</span></span>
                     <span class="fe-num">${formatNumber(r.intensity)}</span>
-                    <span class="fe-num${clearCoping(r) ? ' strong' : ''}">${r.coping !== null ? formatNumber(r.coping) : '—'}</span>
                 </div>
             `;
-        }).join('')}
+        }).join('')}` : '';
+
+    container.innerHTML = `
+        <ul class="insight-findings">${findings.map(f => findingItem(f.tone, f.text)).join('')}</ul>
+        <p class="insight-note">${plural(checkIns.length, 'check-in')} in this time range. Days without a check-in are left out. Patterns, not proof of cause.</p>
+        <div class="legend">
+            <span class="legend-note">Bars: share of check-ins with that feeling. Intensity: how strong it was when you felt it (1 mild, 5 strong).</span>
+        </div>
+        <div class="fe-row fe-head"><span></span><span></span><span>Intensity</span></div>
+        ${section('Positive', rows.filter(r => !r.negative), 'positive')}
+        ${section('Negative', rows.filter(r => r.negative), 'negative')}
         ${tableView(
-            [{ label: 'Feeling' }, { label: 'Check-ins', num: true }, { label: 'Strength', num: true }, { label: 'Coping when felt', num: true }],
-            rows.map(r => [r.name, `${pct(r.share)} (${r.count})`, formatNumber(r.intensity), r.coping !== null ? formatNumber(r.coping) : '—'])
+            [{ label: 'Feeling' }, { label: 'Kind' }, { label: 'Check-ins', num: true }, { label: 'Intensity', num: true }],
+            rows.map(r => [r.name, r.negative ? 'Negative' : 'Positive', `${pct(r.share)} (${r.count})`, formatNumber(r.intensity)])
         )}
     `;
 }
